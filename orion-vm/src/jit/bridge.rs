@@ -15,6 +15,7 @@ use crate::vm::VM;
 use super::runtime::{
     alloc_val, fallar, cstr_to_str, string_to_cptr, decode_val, OrionVal, TAG_BOOL, TAG_DICT, TAG_FLOAT,
     TAG_INT, TAG_LIST, TAG_NULL, TAG_STR, TAG_DECIMAL, alloc_decimal, decimal_of,
+    alloc_dict, dict_ref, val_to_display, JitDict,
 };
 
 /// Marcador de una función de módulo `.orx` ejecutable vía VM.
@@ -65,15 +66,14 @@ pub fn load_orx_module_jit(path: &str) -> i64 {
         globals,
     });
 
-    let mut entries: Vec<(String, i64)> = Vec::new();
+    let mut map = JitDict::new();
     for fname in ctx.functions.keys() {
-        entries.push((fname.clone(), make_vmfn(&ctx, fname)));
+        map.insert(fname.clone(), make_vmfn(&ctx, fname));
     }
     for (k, v) in &ctx.globals {
-        entries.push((k.clone(), value_to_orion(v)));
+        map.insert(k.clone(), value_to_orion(v));
     }
-    let raw = Box::into_raw(Box::new(entries)) as i64;
-    alloc_val(TAG_DICT, raw, 0.0)
+    alloc_dict(map)
 }
 
 /// Registra una función de módulo y devuelve un `OrionVal` TAG_VMFN que la apunta.
@@ -125,10 +125,10 @@ pub fn orion_to_value(ptr: i64) -> Value {
                 Value::list(items.iter().map(|&p| orion_to_value(p)).collect())
             }
             TAG_DICT => {
-                let entries = &*(v.data_i as *const Vec<(String, i64)>);
+                let entries = dict_ref(v.data_i);
 
-                if let Some((_, marca)) = entries.iter().find(|(k, _)| k == "__native_module__") {
-                    return Value::Module(crate::jit::runtime::val_to_display(&decode_val(*marca)));
+                if let Some(marca) = entries.get("__native_module__") {
+                    return Value::Module(val_to_display(&decode_val(*marca)));
                 }
 
                 let mut map: IndexMap<String, Value> = IndexMap::new();
@@ -162,10 +162,7 @@ pub fn value_to_orion(v: &Value) -> i64 {
             alloc_val(TAG_LIST, raw, 0.0)
         }
         Value::Dict(map) => {
-            let entries: Vec<(String, i64)> =
-                map.iter().map(|(k, val)| (k.clone(), value_to_orion(val))).collect();
-            let raw = Box::into_raw(Box::new(entries)) as i64;
-            alloc_val(TAG_DICT, raw, 0.0)
+            alloc_dict(map.iter().map(|(k, val)| (k.clone(), value_to_orion(val))).collect())
         }
         // A module returned by a module (`excel.f`) stays usable as a module.
         Value::Module(name) => crate::jit::runtime::native_module_val(name),
@@ -232,9 +229,26 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
             let n = unsafe { cstr_to_str(v.data_i) }.len();
             Some(alloc_val(TAG_INT, n as i64, 0.0))
         }
-        (TAG_DICT, "len", 1) => {
-            let n = unsafe { &*(v.data_i as *const Vec<(String, i64)>) }.len();
-            Some(alloc_val(TAG_INT, n as i64, 0.0))
+        // Dict reads on the JIT's map: through the VM they copied the dict.
+        (TAG_DICT, _, _) => {
+            let map = unsafe { dict_ref(v.data_i) };
+            match (name, args.len()) {
+                ("len", 1) => Some(alloc_val(TAG_INT, map.len() as i64, 0.0)),
+                ("has_key" | "contains", 2) => {
+                    let key = val_to_display(&unsafe { decode_val(args[1]) });
+                    Some(alloc_val(TAG_BOOL, map.contains_key(&key) as i64, 0.0))
+                }
+                ("keys", 1) => {
+                    let keys: Vec<i64> = map.keys()
+                        .map(|k| alloc_val(TAG_STR, string_to_cptr(k.clone()), 0.0)).collect();
+                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(keys)) as i64, 0.0))
+                }
+                ("values", 1) => {
+                    let vals: Vec<i64> = map.values().copied().collect();
+                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(vals)) as i64, 0.0))
+                }
+                _ => None,
+            }
         }
         (TAG_LIST, _, _) => {
             let items = unsafe { &mut *(v.data_i as *mut Vec<i64>) };

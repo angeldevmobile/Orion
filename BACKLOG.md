@@ -140,7 +140,9 @@ Los números ya no van al heap y la aritmética va en línea (ver CHANGELOG):
 `bucle_int` pasó de 2,06 s y 1241 MB a 0,13 s y 12 MB. Queda:
 
 - **Los strings, listas, dicts e instancias nunca se liberan.** Un bucle que
-  construye strings o listas temporales sigue perdiendo memoria.
+  construye strings o listas temporales sigue perdiendo memoria. (Dicts no
+  longer copy on each write, see CHANGELOG, but the copies made when a dict
+  is shared are still never freed.)
 
 Plan (cada paso se mide con `bench/jit/run_jit.ps1` contra el binario
 anterior en `orion-vm/target/base/`):

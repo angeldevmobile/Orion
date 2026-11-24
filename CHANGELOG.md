@@ -16,6 +16,14 @@ formato AAAA-MM-DD.
   34.9 s and now take 21.7 ms. Dicts are still values (`b = a` then
   `b["x"] = 2` leaves `a` as it was): they are shared until written, and a
   write copies only when another name still holds the dict.
+- **Dicts in the JIT (`--jit`, `--build`) no longer copy on each write, and
+  look keys up by hash.** Each `d[k] = v` copied the whole dict and the JIT
+  never frees, so filling one ran out of memory: a 20,000-row reconciliation
+  took 86 s and 11 GB, and 40,000 rows crashed. It now takes 0.22 s and
+  45 MB, the same as the interpreter. The compiler marks a dict as shared
+  when a second place keeps it (another variable, a list, an argument, a
+  `return`), and only then does a write copy it. `has_key`, `contains`,
+  `keys` and `values` on a dict no longer go through the interpreter.
 
 ### Fixed
 - **`x.field = v` broke the JIT.** Any attribute assignment on a variable

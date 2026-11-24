@@ -1327,3 +1327,70 @@ show c.x"#;
     assert_jit_nativo(src);
     assert_output(src, "5\n5\n");
 }
+
+// Dicts in the JIT: written in place when unshared, still values.
+
+const DICT_ALIAS: &str = r#"fn tocar(d) {
+    d["x"] = 99
+    return d
+}
+fn devolver(d) { return d }
+a = {"x": 1}
+b = a
+b["x"] = 2
+b.y = 3
+show a
+show b
+c = tocar(a)
+show a
+show c
+lst = [a]
+a["x"] = 5
+show lst
+e = lst[0]
+e["x"] = 7
+show lst
+f = {"k": 0}
+g = {"inner": f}
+f["k"] = 1
+show g
+h = {}
+lst2 = []
+lst2.push(h)
+h["z"] = 1
+show lst2
+r = devolver(a)
+r["x"] = 100
+show a
+show r
+"#;
+
+#[test]
+fn diff_dict_escritura_no_se_ve_por_alias() {
+    assert_vm_jit_match(DICT_ALIAS);
+    assert_jit_nativo(DICT_ALIAS);
+}
+
+const DICT_CONTEO: &str = r#"cnt = {}
+i = 0
+while i < 50000 {
+    k = "k${i % 100}"
+    if cnt.has_key(k) {
+        cnt[k] = cnt[k] + 1
+    } else {
+        cnt[k] = 1
+    }
+    i = i + 1
+}
+show len(cnt)
+show cnt["k7"]
+show has_key(cnt, "k99")
+show len(keys(cnt))
+"#;
+
+#[test]
+fn diff_dict_conteo_grande() {
+    // Each write used to copy the whole dict in the JIT, never freed.
+    assert_vm_jit_match(DICT_CONTEO);
+    assert_jit_nativo(DICT_CONTEO);
+}

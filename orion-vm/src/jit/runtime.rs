@@ -16,7 +16,7 @@ pub const TAG_FLOAT: u8 = 2;
 pub const TAG_BOOL:  u8 = 3;
 pub const TAG_STR:   u8 = 4;
 pub const TAG_LIST:    u8 = 5;  // data_i = Box::into_raw(Box<Vec<i64>>)
-pub const TAG_DICT:    u8 = 6;  // data_i = Box::into_raw(Box<Vec<(String, i64)>>)
+pub const TAG_DICT:    u8 = 6;  // data_i = Box::into_raw(Box<JitDict>)
 // TAG_INSTANCE = 7 definido en runtime_oop
 pub const TAG_CLOSURE: u8 = 9;  // data_i = fn_ptr (i64) de la función capturada
 pub const TAG_TASK:    u8 = 10; // data_i = Box<Arc<JitTask>>
@@ -40,11 +40,42 @@ thread_local! {
 //     OrionVal                                                                 
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct OrionVal {
     pub tag:    u8,
     pub _pad:   [u8; 7],
     pub data_i: i64,
     pub data_f: f64,
+}
+
+//     Dicts
+
+/// A dict: the same map as the VM's, holding encoded values.
+pub(crate) type JitDict = HashMap<String, i64>;
+
+/// Byte of a dict's `OrionVal` (`_pad[0]`) set when a second place may hold
+/// it: a write then copies it. Unset, `d[k] = v` writes in place.
+pub const SHARED_OFFSET: i32 = 1;
+
+pub(crate) fn alloc_dict(map: JitDict) -> i64 {
+    alloc_val(TAG_DICT, Box::into_raw(Box::new(map)) as i64, 0.0)
+}
+
+pub(crate) unsafe fn dict_ref<'a>(data_i: i64) -> &'a JitDict {
+    &*(data_i as *const JitDict)
+}
+
+pub(crate) unsafe fn dict_mut<'a>(data_i: i64) -> &'a mut JitDict {
+    &mut *(data_i as *mut JitDict)
+}
+
+/// Key of `d[k]`: a string as is, anything else as it prints.
+pub(crate) unsafe fn dict_key(iv: &OrionVal) -> String {
+    if iv.tag == TAG_STR { cstr_to_str(iv.data_i).to_string() } else { val_to_display(iv) }
+}
+
+pub(crate) unsafe fn is_shared(obj: i64) -> bool {
+    *(obj as *const u8).add(SHARED_OFFSET as usize) != 0
 }
 
 //     Helpers internos                                                         
@@ -155,8 +186,7 @@ pub(crate) fn val_to_display(v: &OrionVal) -> String {
             format!("[{}]", parts.join(", "))
         },
         TAG_DICT  => unsafe {
-            let entries = &*(v.data_i as *const Vec<(String, i64)>);
-            let parts: Vec<String> = entries.iter()
+            let parts: Vec<String> = dict_ref(v.data_i).iter()
                 .map(|(k, p)| format!("{}: {}", k, val_to_display(&decode_val(*p))))
                 .collect();
             format!("{{{}}}", parts.join(", "))
@@ -181,7 +211,7 @@ pub(crate) fn is_truthy_val(v: &OrionVal) -> bool {
         TAG_BOOL  => v.data_i != 0,
         TAG_STR   => unsafe { !cstr_to_str(v.data_i).is_empty() },
         TAG_LIST  => unsafe { !(*(v.data_i as *const Vec<i64>)).is_empty() },
-        TAG_DICT    => unsafe { !(*(v.data_i as *const Vec<(String, i64)>)).is_empty() },
+        TAG_DICT    => unsafe { !dict_ref(v.data_i).is_empty() },
         TAG_CLOSURE | TAG_TASK => true,
         _           => true,
     }
@@ -425,12 +455,9 @@ pub(crate) unsafe fn jit_vals_strict_eq(a: i64, b: i64) -> bool {
         }
         (TAG_DICT,  TAG_DICT)  => {
             // Como IndexMap en la VM: igualdad independiente del orden.
-            let da = &*(av.data_i as *const Vec<(String, i64)>);
-            let db = &*(bv.data_i as *const Vec<(String, i64)>);
+            let (da, db) = (dict_ref(av.data_i), dict_ref(bv.data_i));
             da.len() == db.len()
-                && da.iter().all(|(k, v)| {
-                    db.iter().any(|(k2, v2)| k == k2 && jit_vals_strict_eq(*v, *v2))
-                })
+                && da.iter().all(|(k, v)| db.get(k).is_some_and(|v2| jit_vals_strict_eq(*v, *v2)))
         }
         (super::runtime_oop::TAG_INSTANCE, super::runtime_oop::TAG_INSTANCE) => av.data_i == bv.data_i,
         _ => false,
@@ -573,19 +600,12 @@ pub extern "C" fn rt_make_dict_n(n: i64) -> i64 {
         let mut buf = b.borrow_mut();
         let n = n as usize;
         let flat: Vec<i64> = buf.drain(..n * 2).collect();
-        let mut entries: Vec<(String, i64)> = Vec::with_capacity(n);
+        let mut map = JitDict::with_capacity(n);
         for i in 0..n {
-            let val_ptr = flat[i * 2];
-            let key_ptr = flat[i * 2 + 1];
-            let key_str = unsafe {
-                let kv = decode_val(key_ptr);
-                if kv.tag == TAG_STR { cstr_to_str(kv.data_i).to_string() }
-                else { val_to_display(&kv) }
-            };
-            entries.push((key_str, val_ptr));
+            let key = unsafe { dict_key(&decode_val(flat[i * 2 + 1])) };
+            map.insert(key, flat[i * 2]);
         }
-        let raw = Box::into_raw(Box::new(entries)) as i64;
-        alloc_val(TAG_DICT, raw, 0.0)
+        alloc_dict(map)
     })
 }
 
@@ -606,13 +626,11 @@ pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
                 }
             }
             TAG_DICT => {
-                let entries = &*(ov.data_i as *const Vec<(String, i64)>);
-                let key_str = if iv.tag == TAG_STR { cstr_to_str(iv.data_i).to_string() }
-                              else { val_to_display(&iv) };
-                for (k, p) in entries {
-                    if k == &key_str { return *p; }
+                let key = dict_key(&iv);
+                match dict_ref(ov.data_i).get(&key) {
+                    Some(&p) => p,
+                    None => fallar(format!("Key '{}' not found", key)),
                 }
-                fallar(format!("Key '{}' not found", key_str))
             }
             TAG_STR => {
                 let s = cstr_to_str(ov.data_i);
@@ -648,20 +666,23 @@ pub extern "C" fn rt_set_index(obj: i64, idx: i64, val: i64) -> i64 {
                 obj
             }
             TAG_DICT => {
-                let entries = &*(ov.data_i as *const Vec<(String, i64)>);
-                let mut new_entries = entries.clone();
-                let key_str = if iv.tag == TAG_STR { cstr_to_str(iv.data_i).to_string() }
-                              else { val_to_display(&iv) };
-                let mut found = false;
-                for entry in &mut new_entries {
-                    if entry.0 == key_str { entry.1 = val; found = true; break; }
-                }
-                if !found { new_entries.push((key_str, val)); }
-                let raw = Box::into_raw(Box::new(new_entries)) as i64;
-                alloc_val(TAG_DICT, raw, 0.0)
+                let mut map = dict_ref(ov.data_i).clone();
+                map.insert(dict_key(&iv), val);
+                alloc_dict(map)
             }
             _ => fallar("SetIndex: unsupported type"),
         }
+    }
+}
+
+/// `d[k] = v` stored back into `d`: in place unless the dict is shared.
+#[no_mangle]
+pub extern "C" fn rt_set_index_var(obj: i64, idx: i64, val: i64) -> i64 {
+    unsafe {
+        let ov = decode_val(obj);
+        if ov.tag != TAG_DICT || is_shared(obj) { return rt_set_index(obj, idx, val); }
+        dict_mut(ov.data_i).insert(dict_key(&decode_val(idx)), val);
+        obj
     }
 }
 
@@ -805,11 +826,9 @@ pub extern "C" fn rt_read_env(key: i64, cast_ptr: i64) -> i64 {
 /// A native module in the JIT: a dict marked with its name, which
 /// `bridge::orion_to_value` turns back into `Value::Module`.
 pub(crate) fn native_module_val(name: &str) -> i64 {
-    let entries: Vec<(String, i64)> = vec![(
-        "__native_module__".to_string(),
-        alloc_val(TAG_STR, string_to_cptr(name.to_string()), 0.0),
-    )];
-    alloc_val(TAG_DICT, Box::into_raw(Box::new(entries)) as i64, 0.0)
+    let mut map = JitDict::new();
+    map.insert("__native_module__".to_string(), alloc_val(TAG_STR, string_to_cptr(name.to_string()), 0.0));
+    alloc_dict(map)
 }
 
 #[no_mangle]
@@ -832,15 +851,9 @@ pub extern "C" fn rt_use_module(path_ptr: i64) -> i64 {
         match base_name {
             "math" => {
                 use std::f64::consts;
-                let entries: Vec<(String, i64)> = vec![
-                    ("PI".to_string(),  alloc_val(TAG_FLOAT, 0, consts::PI)),
-                    ("E".to_string(),   alloc_val(TAG_FLOAT, 0, consts::E)),
-                    ("TAU".to_string(), alloc_val(TAG_FLOAT, 0, consts::TAU)),
-                    ("PHI".to_string(), alloc_val(TAG_FLOAT, 0, 1.618_033_988_749_895)),
-                    ("INF".to_string(), alloc_val(TAG_FLOAT, 0, f64::INFINITY)),
-                ];
-                let raw = Box::into_raw(Box::new(entries)) as i64;
-                alloc_val(TAG_DICT, raw, 0.0)
+                let consts = [("PI", consts::PI), ("E", consts::E), ("TAU", consts::TAU),
+                              ("PHI", 1.618_033_988_749_895), ("INF", f64::INFINITY)];
+                alloc_dict(consts.iter().map(|&(k, f)| (k.to_string(), alloc_val(TAG_FLOAT, 0, f))).collect())
             }
             // Módulos nativos Rust (fs, json, random, datetime, ...) → marcador Module.
             name if crate::modules::is_known_module(name) => native_module_val(name),

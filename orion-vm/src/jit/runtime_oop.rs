@@ -7,6 +7,7 @@ use indexmap::IndexMap as HashMap;
 use super::runtime::{
     fallar, nombre_tipo,
     alloc_val, cstr_to_str, string_to_cptr, val_to_display, decode_val,
+    alloc_dict, dict_mut, dict_ref, is_shared,
     ARG_BUF, TAG_BOOL, TAG_DECIMAL, TAG_DICT, TAG_FLOAT, TAG_INT, TAG_LIST, TAG_NULL, TAG_STR,
 };
 use crate::value::Value;
@@ -192,13 +193,11 @@ pub extern "C" fn rt_get_attr(obj: i64, name_ptr: i64) -> i64 {
                 return fallar(format!("GetAttr '{}': campo no encontrado en '{}'", name, inst.shape_name))
             }
             TAG_DICT => {
-                let entries = &*(oval.data_i as *const Vec<(String, i64)>);
+                let map = dict_ref(oval.data_i);
                 let name = cstr_to_str(name_ptr);
-                for (k, v) in entries {
-                    if k == name { return *v; }
-                }
+                if let Some(&v) = map.get(name) { return v; }
                 // On a native module, ask the module, like the VM (`excel.f`).
-                if let Some((_, marker)) = entries.iter().find(|(k, _)| k == "__native_module__") {
+                if let Some(marker) = map.get("__native_module__") {
                     let mod_name = val_to_display(&decode_val(*marker));
                     return match crate::modules::call(&mod_name, name, vec![]) {
                         Ok(ev) => super::bridge::value_to_orion(&crate::vm::eval_to_value(ev)),
@@ -232,15 +231,23 @@ pub extern "C" fn rt_set_attr(obj: i64, name_ptr: i64, val: i64) -> i64 {
             }
             // Dicts are values: return a new dict, like SetIndex and the VM.
             TAG_DICT => {
-                let mut entries = (*(oval.data_i as *const Vec<(String, i64)>)).clone();
-                match entries.iter_mut().find(|(k, _)| k == name) {
-                    Some((_, v)) => *v = val,
-                    None => entries.push((name.to_string(), val)),
-                }
-                alloc_val(TAG_DICT, Box::into_raw(Box::new(entries)) as i64, 0.0)
+                let mut map = dict_ref(oval.data_i).clone();
+                map.insert(name.to_string(), val);
+                alloc_dict(map)
             }
             _ => fallar(format!("SetAttr: cannot set an attribute on a value of type {}", nombre_tipo(&oval))),
         }
+    }
+}
+
+/// `d.k = v` stored back into `d`: in place unless the dict is shared.
+#[no_mangle]
+pub extern "C" fn rt_set_attr_var(obj: i64, name_ptr: i64, val: i64) -> i64 {
+    unsafe {
+        let oval = decode_val(obj);
+        if oval.tag != TAG_DICT || is_shared(obj) { return rt_set_attr(obj, name_ptr, val); }
+        dict_mut(oval.data_i).insert(cstr_to_str(name_ptr).to_string(), val);
+        obj
     }
 }
 
@@ -502,10 +509,10 @@ unsafe fn call_method_list(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
 
 unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
     use super::bridge::{call_vmfn, orion_to_value, value_to_orion, TAG_VMFN};
-    let entries = &*(data_i as *const Vec<(String, i64)>);
+    let entries = dict_ref(data_i);
     let name    = cstr_to_str(name_ptr);
 
-    if let Some((_, marker)) = entries.iter().find(|(k, _)| k == "__native_module__") {
+    if let Some(marker) = entries.get("__native_module__") {
         let mod_name = val_to_display(&decode_val(*marker));
         let vm_args: Vec<crate::value::Value> = args.iter().map(|&p| orion_to_value(p)).collect();
         let eval_args: Vec<crate::eval_value::EvalValue> =
@@ -518,7 +525,7 @@ unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
 
     // Una función definida en el dict (namespace de paquete `.orx`) tiene
     // prioridad sobre los métodos nativos de dict del mismo nombre.
-    if let Some((_, v)) = entries.iter().find(|(k, _)| k == name) {
+    if let Some(v) = entries.get(name) {
         if decode_val(*v).tag == TAG_VMFN {
             return call_vmfn(decode_val(*v).data_i, args);
         }
@@ -541,12 +548,12 @@ unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
         }
         "contains" | "has_key" => {
             let key = args.first().map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
-            let found = entries.iter().any(|(k, _)| k == &key);
+            let found = entries.contains_key(&key);
             alloc_val(TAG_BOOL, if found { 1 } else { 0 }, 0.0)
         }
         "get" => {
             let key = args.first().map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
-            entries.iter().find(|(k, _)| k == &key).map(|(_, v)| *v)
+            entries.get(&key).copied()
                 .unwrap_or_else(|| alloc_val(TAG_NULL, 0, 0.0))
         }
         _ => { return fallar(format!("Dict has no method '{}'", name)) }

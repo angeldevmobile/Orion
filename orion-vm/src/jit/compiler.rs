@@ -30,6 +30,7 @@ struct RuntimeIds {
     make_dict_n:     FuncId,
     get_index:       FuncId,
     set_index:       FuncId,
+    set_index_var:   FuncId,  // `d[k] = v` stored back into `d`
     // Manejo de errores — JIT-3
     set_error:       FuncId,
     take_error:      FuncId,
@@ -50,6 +51,7 @@ struct RuntimeIds {
     create_instance:    FuncId,  // rt_create_instance_and_init(name_ptr, n_args) -> i64
     get_attr:           FuncId,  // rt_get_attr(obj, name_ptr) -> i64
     set_attr:           FuncId,  // rt_set_attr(obj, name_ptr, val)
+    set_attr_var:       FuncId,  // `d.k = v` stored back into `d`
     is_instance:        FuncId,  // rt_is_instance(obj, name_ptr) -> i64
     get_self:           FuncId,  // rt_get_current_self() -> i64
     push_self:          FuncId,  // rt_push_self(inst)
@@ -329,6 +331,7 @@ impl CodeGen<JITModule> {
         sym!("rt_make_dict_n",     super::runtime::rt_make_dict_n);
         sym!("rt_get_index",       super::runtime::rt_get_index);
         sym!("rt_set_index",       super::runtime::rt_set_index);
+        sym!("rt_set_index_var",   super::runtime::rt_set_index_var);
         sym!("rt_set_error",           super::runtime::rt_set_error);
         sym!("rt_take_error",          super::runtime::rt_take_error);
         sym!("rt_error_pending",       super::runtime::rt_error_pending);
@@ -344,6 +347,7 @@ impl CodeGen<JITModule> {
         sym!("rt_create_instance_and_init",super::runtime_oop::rt_create_instance_and_init);
         sym!("rt_get_attr",                super::runtime_oop::rt_get_attr);
         sym!("rt_set_attr",                super::runtime_oop::rt_set_attr);
+        sym!("rt_set_attr_var",            super::runtime_oop::rt_set_attr_var);
         sym!("rt_is_instance",             super::runtime_oop::rt_is_instance);
         sym!("rt_get_current_self",        super::runtime_oop::rt_get_current_self);
         sym!("rt_push_self",               super::runtime_oop::rt_push_self);
@@ -514,6 +518,7 @@ impl<M: Module> CodeGen<M> {
         let make_dict_n     = decl!("rt_make_dict_n",     [i],         [i]);
         let get_index       = decl!("rt_get_index",       [i, i],      [i]);
         let set_index       = decl!("rt_set_index",       [i, i, i],   [i]);
+        let set_index_var   = decl!("rt_set_index_var",   [i, i, i],   [i]);
         let set_error          = decl!("rt_set_error",          [i],         []);
         let take_error         = decl!("rt_take_error",         [],          [i]);
         let raise_exit         = decl!("rt_raise_exit",         [i],         []);
@@ -531,6 +536,7 @@ impl<M: Module> CodeGen<M> {
         let create_instance    = decl!("rt_create_instance_and_init",[i, i],    [i]);
         let get_attr           = decl!("rt_get_attr",                [i, i],    [i]);
         let set_attr           = decl!("rt_set_attr",                [i, i, i], [i]);
+        let set_attr_var       = decl!("rt_set_attr_var",            [i, i, i], [i]);
         let is_instance        = decl!("rt_is_instance",             [i, i],    [i]);
         let get_self           = decl!("rt_get_current_self",        [],        [i]);
         let push_self          = decl!("rt_push_self",               [i],       []);
@@ -569,11 +575,11 @@ impl<M: Module> CodeGen<M> {
 
         self.rt = Some(RuntimeIds {
             make_null, make_int, make_decimal, make_str,
-            push_arg, make_list_n, make_dict_n, get_index, set_index,
+            push_arg, make_list_n, make_dict_n, get_index, set_index, set_index_var,
             set_error, take_error, raise_exit, error_pending,
             read_input, read_input_choices, read_file, write_file, read_env, use_module,
             store_global, load_global,
-            create_instance, get_attr, set_attr, is_instance,
+            create_instance, get_attr, set_attr, set_attr_var, is_instance,
             get_self, push_self, pop_self, get_self_field, set_self_field, call_method,
             call_builtin,
             make_closure, call_async, spawn, rt_await,
@@ -761,6 +767,7 @@ impl<M: Module> CodeGen<M> {
         let make_dict_n_ref = self.module.declare_func_in_func(rt.make_dict_n,     &mut ctx.func);
         let get_index_ref   = self.module.declare_func_in_func(rt.get_index,       &mut ctx.func);
         let set_index_ref   = self.module.declare_func_in_func(rt.set_index,       &mut ctx.func);
+        let set_index_var_ref = self.module.declare_func_in_func(rt.set_index_var, &mut ctx.func);
         let set_error_ref          = self.module.declare_func_in_func(rt.set_error,          &mut ctx.func);
         let take_error_ref         = self.module.declare_func_in_func(rt.take_error,         &mut ctx.func);
         let raise_exit_ref         = self.module.declare_func_in_func(rt.raise_exit,         &mut ctx.func);
@@ -776,6 +783,7 @@ impl<M: Module> CodeGen<M> {
         let create_instance_ref    = self.module.declare_func_in_func(rt.create_instance,    &mut ctx.func);
         let get_attr_ref           = self.module.declare_func_in_func(rt.get_attr,           &mut ctx.func);
         let set_attr_ref           = self.module.declare_func_in_func(rt.set_attr,           &mut ctx.func);
+        let set_attr_var_ref       = self.module.declare_func_in_func(rt.set_attr_var,       &mut ctx.func);
         let is_instance_ref        = self.module.declare_func_in_func(rt.is_instance,        &mut ctx.func);
         let get_self_ref           = self.module.declare_func_in_func(rt.get_self,           &mut ctx.func);
         let _push_self_ref         = self.module.declare_func_in_func(rt.push_self,          &mut ctx.func);
@@ -911,6 +919,17 @@ impl<M: Module> CodeGen<M> {
         // Compilar instrucciones
         let mut stack: Vec<cranelift_codegen::ir::Value> = Vec::new();
         let mut terminated = false;
+        // Values no one else holds yet (literals, results of operations, new
+        // collections). Any other value that a second place keeps is marked
+        // shared, so a later `d[k] = v` copies it instead of writing in place.
+        // Once kept somewhere a value is not fresh: `LoadVar` returns the same SSA value.
+        let mut fresh: HashSet<cranelift_codegen::ir::Value> = HashSet::new();
+        macro_rules! escape {
+            ($v:expr) => {{
+                let v = $v;
+                if !fresh.remove(&v) { inline::mark_shared(&mut builder, v); }
+            }};
+        }
 
         // JIT-3: pre-computar qué bloques son de handler (reciben el error al entrar)
         let handler_block_addrs: HashSet<usize> = instructions.iter()
@@ -952,7 +971,9 @@ impl<M: Module> CodeGen<M> {
                 let b = stack.pop().ok_or(concat!(stringify!($fref), ": pila vacía"))?;
                 let a = stack.pop().ok_or(concat!(stringify!($fref), ": pila vacía"))?;
                 let call = builder.ins().call($fref, &[a, b]);
-                stack.push(builder.inst_results(call)[0]);
+                let r = builder.inst_results(call)[0];
+                fresh.insert(r);
+                stack.push(r);
             }};
         }
         macro_rules! binop_check {
@@ -996,7 +1017,9 @@ impl<M: Module> CodeGen<M> {
                 builder.ins().jump(merge, &[r]);
 
                 builder.switch_to_block(merge);
-                stack.push(builder.block_params(merge)[0]);
+                let r = builder.block_params(merge)[0];
+                fresh.insert(r);
+                stack.push(r);
             }};
         }
         // Condición de un salto: `true`/`false`/`null` se deciden en línea.
@@ -1025,7 +1048,9 @@ impl<M: Module> CodeGen<M> {
             ($fref:expr) => {{
                 let a = stack.pop().ok_or(concat!(stringify!($fref), ": pila vacía"))?;
                 let call = builder.ins().call($fref, &[a]);
-                stack.push(builder.inst_results(call)[0]);
+                let r = builder.inst_results(call)[0];
+                fresh.insert(r);
+                stack.push(r);
             }};
         }
 
@@ -1140,6 +1165,7 @@ impl<M: Module> CodeGen<M> {
                 }
                 Instruction::StoreVar(name) | Instruction::StoreConst(name) => {
                     let val = stack.pop().ok_or("StoreVar: pila vacía")?;
+                    escape!(val);
                     if let Some(&var) = var_table.get(name) {
                         builder.def_var(var, val);
                     }
@@ -1263,6 +1289,7 @@ impl<M: Module> CodeGen<M> {
                         args.reverse();
                         // push args para el on_create
                         for &arg in &args {
+                            escape!(arg);
                             builder.ins().call(push_arg_ref, &[arg]);
                         }
                         let name_ptr = self.cstr_ptr(&mut builder, fname);
@@ -1275,9 +1302,13 @@ impl<M: Module> CodeGen<M> {
                             .map(|_| stack.pop().ok_or("Call: pila vacía"))
                             .collect::<Result<_, _>>()?;
                         args.reverse();
+                        for &arg in &args { escape!(arg); }
                         let call = builder.ins().call(fref, &args);
-                        stack.push(builder.inst_results(call)[0]);
-                        check!(*stack.last().unwrap());
+                        // The callee marked what it returns (see Return).
+                        let r = builder.inst_results(call)[0];
+                        fresh.insert(r);
+                        stack.push(r);
+                        check!(r);
                     } else {
                         // Builtin (str, len, push, range, ...): se despacha vía la VM.
                         // Args al ARG_BUF en orden (elem_0 primero), luego rt_call_builtin.
@@ -1285,7 +1316,10 @@ impl<M: Module> CodeGen<M> {
                             .map(|_| stack.pop().ok_or("Call builtin: pila vacía"))
                             .collect::<Result<_, _>>()?;
                         args.reverse();
+                        // Other builtins get a copy through the VM; push keeps its item.
+                        let guarda = matches!(fname.as_str(), "push" | "append");
                         for &arg in &args {
+                            if guarda { escape!(arg); }
                             builder.ins().call(push_arg_ref, &[arg]);
                         }
                         let name_ptr = self.cstr_ptr(&mut builder, fname);
@@ -1300,6 +1334,7 @@ impl<M: Module> CodeGen<M> {
                         builder.ins().return_(&[]);
                     } else {
                         let ret = if let Some(v) = stack.pop() {
+                            escape!(v);
                             v
                         } else {
                             let c = builder.ins().call(make_null_ref, &[]);
@@ -1320,6 +1355,8 @@ impl<M: Module> CodeGen<M> {
                 Instruction::Pop => { stack.pop(); }
                 Instruction::Dup => {
                     let top = stack.last().cloned().ok_or("Dup: pila vacía")?;
+                    // Two copies on the stack: no longer held by a single place.
+                    fresh.remove(&top);
                     stack.push(top);
                 }
 
@@ -1352,6 +1389,7 @@ impl<M: Module> CodeGen<M> {
                 }
                 Instruction::Raise => {
                     let msg = stack.pop().ok_or("Raise: pila vacía")?;
+                    escape!(msg);
                     if let Some(&handler_block) = handler_stack.last() {
                         builder.ins().call(set_error_ref, &[msg]);
                         builder.ins().jump(handler_block, &[]);
@@ -1374,12 +1412,15 @@ impl<M: Module> CodeGen<M> {
                         .map(|_| stack.pop().ok_or("MakeList: pila vacía"))
                         .collect::<Result<_, _>>()?;
                     items.reverse(); // items[0] = primer elemento de la lista
-                    for item in &items {
-                        builder.ins().call(push_arg_ref, &[*item]);
+                    for &item in &items {
+                        escape!(item);
+                        builder.ins().call(push_arg_ref, &[item]);
                     }
                     let nv = builder.ins().iconst(types::I64, n as i64);
                     let call = builder.ins().call(make_list_n_ref, &[nv]);
-                    stack.push(builder.inst_results(call)[0]);
+                    let r = builder.inst_results(call)[0];
+                    fresh.insert(r);
+                    stack.push(r);
                 }
                 Instruction::MakeDict(n_count) => {
                     let n = *n_count as usize;
@@ -1390,12 +1431,15 @@ impl<M: Module> CodeGen<M> {
                         pares.push((val, key));
                     }
                     for (val, key) in pares.into_iter().rev() {
+                        escape!(val);
                         builder.ins().call(push_arg_ref, &[val]);
                         builder.ins().call(push_arg_ref, &[key]);
                     }
                     let nv = builder.ins().iconst(types::I64, n as i64);
                     let call = builder.ins().call(make_dict_n_ref, &[nv]);
-                    stack.push(builder.inst_results(call)[0]);
+                    let r = builder.inst_results(call)[0];
+                    fresh.insert(r);
+                    stack.push(r);
                 }
                 Instruction::GetIndex => {
                     let idx = stack.pop().ok_or("GetIndex: pila vacía")?;
@@ -1408,9 +1452,15 @@ impl<M: Module> CodeGen<M> {
                     let val = stack.pop().ok_or("SetIndex: pila vacía")?;
                     let idx = stack.pop().ok_or("SetIndex: pila vacía")?;
                     let obj = stack.pop().ok_or("SetIndex: pila vacía")?;
-                    let call = builder.ins().call(set_index_ref, &[obj, idx, val]);
-                    stack.push(builder.inst_results(call)[0]);
-                    check!(*stack.last().unwrap());
+                    escape!(val);
+                    // `d[k] = v` goes back into `d` (codegen emits StoreVar d): in place.
+                    let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
+                    let f = if de_vuelta { set_index_var_ref } else { set_index_ref };
+                    let call = builder.ins().call(f, &[obj, idx, val]);
+                    let r = builder.inst_results(call)[0];
+                    fresh.insert(r);
+                    stack.push(r);
+                    check!(r);
                 }
 
                 //    OOP — JIT-5                                              
@@ -1426,11 +1476,16 @@ impl<M: Module> CodeGen<M> {
                 Instruction::SetAttr(attr) => {
                     let val = stack.pop().ok_or("SetAttr: pila vacía (val)")?;
                     let obj = stack.pop().ok_or("SetAttr: pila vacía (obj)")?;
+                    escape!(val);
                     let name_ptr = self.cstr_ptr(&mut builder, attr);
                     // Leaves the object on the stack, like the VM: the codegen
                     // follows with StoreVar (write-back) or Pop.
-                    let call = builder.ins().call(set_attr_ref, &[obj, name_ptr, val]);
-                    stack.push(builder.inst_results(call)[0]);
+                    let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
+                    let f = if de_vuelta { set_attr_var_ref } else { set_attr_ref };
+                    let call = builder.ins().call(f, &[obj, name_ptr, val]);
+                    let r = builder.inst_results(call)[0];
+                    fresh.insert(r);
+                    stack.push(r);
                     check_pending!();
                     // In an act, `alias.field = v` may have changed `me`: reload the
                     // local copy of that field (field writes are synced at once).
@@ -1463,6 +1518,7 @@ impl<M: Module> CodeGen<M> {
                         .collect::<Result<_, _>>()?;
                     args.reverse();
                     for &arg in &args {
+                        escape!(arg);
                         builder.ins().call(push_arg_ref, &[arg]);
                     }
                     let obj = stack.pop().ok_or("CallMethod: pila vacía (obj)")?;
@@ -1541,6 +1597,7 @@ impl<M: Module> CodeGen<M> {
                         .collect::<Result<_, _>>()?;
                     args.reverse();
                     for &arg in &args {
+                        escape!(arg);
                         builder.ins().call(push_arg_ref, &[arg]);
                     }
                     let name_ptr = self.cstr_ptr(&mut builder, fname);
@@ -1604,7 +1661,7 @@ mod inline {
     use cranelift_codegen::ir::{types, InstBuilder, MemFlags, Value};
     use cranelift_frontend::FunctionBuilder;
 
-    use crate::jit::runtime::{DOUBLE_OFFSET, INT_TAG, VAL_FALSE, VAL_TRUE};
+    use crate::jit::runtime::{DOUBLE_OFFSET, INT_TAG, SHARED_OFFSET, TAG_DICT, VAL_FALSE, VAL_TRUE};
 
     pub type Op = fn(&mut FunctionBuilder, Value, Value) -> (Value, Value);
 
@@ -1658,6 +1715,27 @@ mod inline {
         let t = b.ins().iconst(types::I64, VAL_TRUE);
         let f = b.ins().iconst(types::I64, VAL_FALSE);
         b.ins().select(c, t, f)
+    }
+
+    /// Sets the shared byte of `v` if it points to a dict (see `SHARED_OFFSET`).
+    pub fn mark_shared(b: &mut FunctionBuilder, v: Value) {
+        let check = b.create_block();
+        let set = b.create_block();
+        let done = b.create_block();
+        // Heap pointers lie between the immediate constants and the doubles.
+        let lo = b.ins().icmp_imm(IntCC::UnsignedGreaterThan, v, VAL_TRUE);
+        let hi = b.ins().icmp_imm(IntCC::UnsignedLessThan, v, DOUBLE_OFFSET);
+        let ptr = b.ins().band(lo, hi);
+        b.ins().brif(ptr, check, &[], done, &[]);
+        b.switch_to_block(check);
+        let tag = b.ins().load(types::I8, MemFlags::trusted(), v, 0);
+        let dict = b.ins().icmp_imm(IntCC::Equal, tag, TAG_DICT as i64);
+        b.ins().brif(dict, set, &[], done, &[]);
+        b.switch_to_block(set);
+        let one = b.ins().iconst(types::I8, 1);
+        b.ins().store(MemFlags::trusted(), one, v, SHARED_OFFSET);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
     }
 
     fn yes(b: &mut FunctionBuilder) -> Value {
