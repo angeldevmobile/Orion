@@ -1088,3 +1088,42 @@ fn un_error_a_mitad_de_un_bucle_llega_a_su_attempt() {
 }
 contar(3000)"#);
 }
+
+// ── Dicts: by-value, shared until written ─────────────────────────────────
+
+#[test]
+fn dict_insertar_en_bucle_no_copia_y_cuenta_bien() {
+    // Used to copy the whole dict on each d[k] = v: 20k inserts took ~35 s.
+    run_ok(r#"d = {}
+i = 0
+while i < 50000 {
+    d["k${i}"] = i
+    i = i + 1
+}
+if len(d) != 50000 { error "len=${len(d)}" }
+if d["k49999"] != 49999 { error "last key lost" }"#);
+}
+
+#[test]
+fn dict_alias_no_ve_la_escritura() {
+    // Dicts are values: writing through one name must not change the other.
+    run_ok(r#"a = {"x": 1}
+b = a
+b["x"] = 2
+b.y = 3
+if a["x"] != 1 { error "a changed via b[k]" }
+if len(a) != 1 { error "a changed via b.y" }
+if b["x"] != 2 or b["y"] != 3 { error "b lost its writes" }"#);
+}
+
+#[test]
+fn dict_escritura_en_funcion_no_toca_al_llamador() {
+    run_ok(r#"fn tocar(d) {
+    d["x"] = 99
+    return d
+}
+a = {"x": 1}
+c = tocar(a)
+if a["x"] != 1 { error "caller dict changed" }
+if c["x"] != 99 { error "returned dict lost the write" }"#);
+}

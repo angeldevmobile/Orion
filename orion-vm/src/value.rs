@@ -152,7 +152,7 @@ pub fn from_send(sv: SendValue) -> Value {
         SendValue::Decimal(d)  => Value::Decimal(d),
         SendValue::Str(s)      => Value::Str(s),
         SendValue::List(items) => Value::list(items.into_iter().map(from_send).collect()),
-        SendValue::Dict(map)   => Value::Dict(map.into_iter().map(|(k, v)| (k, from_send(v))).collect()),
+        SendValue::Dict(map)   => Value::dict(map.into_iter().map(|(k, v)| (k, from_send(v))).collect()),
         SendValue::Ptr(p)      => Value::Ptr(p),
     }
 }
@@ -167,7 +167,8 @@ pub enum Value {
     Str(String),
     Bool(bool),
     List(Rc<RefCell<ListData>>),
-    Dict(IndexMap<String, Value>),
+    /// By-value semantics, shared until written: a write copies only if shared.
+    Dict(Rc<IndexMap<String, Value>>),
     Instance(Rc<RefCell<InstanceData>>),
     Closure { fn_name: String, env: Rc<RefCell<IndexMap<String, Value>>> },
     /// Handle a una tarea asíncrona en curso (parking + cancelación).
@@ -234,6 +235,11 @@ impl Value {
         Value::List(Rc::new(RefCell::new(ListData(items))))
     }
 
+    /// Wraps a map as a dict value.
+    pub fn dict(map: IndexMap<String, Value>) -> Value {
+        Value::Dict(Rc::new(map))
+    }
+
     pub fn type_name(&self) -> String {
         match self {
             Value::Int(_)      => "int".to_string(),
@@ -286,7 +292,7 @@ impl Value {
             }
             Value::Dict(map) => {
                 let mut m = IndexMap::new();
-                for (k, v) in map {
+                for (k, v) in map.iter() {
                     m.insert(k.clone(), v.to_send()?);
                 }
                 Ok(SendValue::Dict(m))

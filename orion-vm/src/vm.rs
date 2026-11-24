@@ -485,6 +485,19 @@ impl VM {
         Ok(false)
     }
 
+    /// `d[k] = v` is `LoadVar d .. SetIndex; StoreVar d`: drops the variable's own
+    /// reference to the dict so the write does not copy it; StoreVar puts it back.
+    fn release_store_target(&mut self, map: &Rc<IndexMap<String, Value>>) {
+        let Some(frame) = self.call_stack.last_mut() else { return };
+        let Some(Instruction::StoreVar(name)) = frame.instructions.get(frame.ip) else { return };
+        if frame.consts.contains(name) { return; }
+        if let Some(slot) = frame.vars.get_mut(name) {
+            if matches!(slot, Value::Dict(m) if Rc::ptr_eq(m, map)) {
+                *slot = Value::Null;
+            }
+        }
+    }
+
     /// Lleva el error al `attempt` abierto más cercano, si lo hay.
     fn recover(&mut self, e: String) -> Result<bool, String> {
         if let Some(handler) = self.error_handlers.pop() {
@@ -835,7 +848,8 @@ impl VM {
                     // Dicts son por valor: insertamos y devolvemos el dict modificado;
                     // AssignAttr lo re-asigna a la variable (igual que v["k"] = val).
                     Value::Dict(mut map) => {
-                        map.insert(attr.clone(), val);
+                        self.release_store_target(&map);
+                        Rc::make_mut(&mut map).insert(attr.clone(), val);
                         self.value_stack.push(Value::Dict(map));
                     }
                     _ => return Err(format!(
@@ -1262,7 +1276,7 @@ impl VM {
                 for (key, val) in pairs.into_iter().rev() {
                     map.insert(key, val);
                 }
-                self.value_stack.push(Value::Dict(map));
+                self.value_stack.push(Value::dict(map));
             }
             Instruction::GetIndex => {
                 let idx = self.pop()?;
@@ -1327,7 +1341,8 @@ impl VM {
                             Value::Str(s) => s,
                             other => other.to_string(),
                         };
-                        map.insert(key, val);
+                        self.release_store_target(&map);
+                        Rc::make_mut(&mut map).insert(key, val);
                         self.value_stack.push(Value::Dict(map));
                     }
                     _ => return Err("SetIndex: unsupported type".to_string()),
@@ -1810,7 +1825,7 @@ impl VM {
             }
         }
 
-        Ok(Value::Dict(ns))
+        Ok(Value::dict(ns))
     }
 
     /// Módulo math builtin con funciones nativas Rust.
@@ -1860,7 +1875,7 @@ impl VM {
         }
 
 
-        Value::Dict(ns)
+        Value::dict(ns)
     }
 
     /// Invoca un callable por nombre (string) con los argumentos dados
@@ -1918,7 +1933,7 @@ impl VM {
         let mut result = Vec::with_capacity(data.len());
         for row in &data {
             let mut new_row = match row {
-                Value::Dict(m) => m.clone(),
+                Value::Dict(m) => (**m).clone(),
                 other => return Err(format!(
                     "excel.compute: each row must be a dict, got {:?}", other
                 )),
@@ -1928,7 +1943,7 @@ impl VM {
                 let computed = self.call_value(fn_val, vec![row.clone()])?;
                 new_row.insert(col_name.clone(), computed);
             }
-            result.push(Value::Dict(new_row));
+            result.push(Value::dict(new_row));
         }
         Ok(Value::list(result))
     }
@@ -2636,19 +2651,19 @@ impl VM {
         req_map.insert("path".to_string(),    Value::Str(path));
         req_map.insert("method".to_string(),  Value::Str(method));
         req_map.insert("body".to_string(),    Value::Str(body_str));
-        req_map.insert("headers".to_string(), Value::Dict(headers_map));
+        req_map.insert("headers".to_string(), Value::dict(headers_map));
         req_map.insert("ip".to_string(),      Value::Str(client_ip));
-        req_map.insert("query".to_string(),   Value::Dict(query_map));
-        req_map.insert("params".to_string(),  Value::Dict(params));
-        req_map.insert("cookies".to_string(), Value::Dict(cookies_map));
+        req_map.insert("query".to_string(),   Value::dict(query_map));
+        req_map.insert("params".to_string(),  Value::dict(params));
+        req_map.insert("cookies".to_string(), Value::dict(cookies_map));
         req_map.insert("json".to_string(),    body_json);
-        req_map.insert("form".to_string(),    Value::Dict(form_map));
+        req_map.insert("form".to_string(),    Value::dict(form_map));
         req_map.insert("files".to_string(),   Value::list(files_list));
         req_map.insert("sid".to_string(),     Value::Str(sid.clone()));
         if let Some(u) = guard_user {
             req_map.insert("user".to_string(), u);
         }
-        let req_val = Value::Dict(req_map);
+        let req_val = Value::dict(req_map);
 
         let mut early_response: Option<Value> = None;
         for mw in &middlewares {
@@ -2714,7 +2729,7 @@ impl VM {
                 // cookies: Dict → un Set-Cookie por entrada. Valor simple gana
                 // "; Path=/"; un valor con ';' trae sus atributos y va tal cual.
                 if let Some(Value::Dict(cm)) = m.get("cookies") {
-                    for (k, v) in cm {
+                    for (k, v) in cm.iter() {
                         let val = v.to_string();
                         let cookie = if val.contains(';') {
                             format!("{}={}", k, val)
@@ -3002,7 +3017,7 @@ impl VM {
             "values" => {
                 let val = args.into_iter().next().ok_or("values() expects one argument")?;
                 match val {
-                    Value::Dict(m) => Ok(Some(Value::list(m.into_values().collect()))),
+                    Value::Dict(m) => Ok(Some(Value::list(Rc::unwrap_or_clone(m).into_values().collect()))),
                     _ => Err("values(): expects a dict".to_string()),
                 }
             }
@@ -3589,7 +3604,7 @@ fn json_to_value(v: serde_json::Value) -> Value {
             for (k, val) in map {
                 hm.insert(k, json_to_value(val));
             }
-            Value::Dict(hm)
+            Value::dict(hm)
         }
     }
 }
@@ -3659,7 +3674,7 @@ fn parse_multipart(body: &[u8], boundary: &str) -> (IndexMap<String, Value>, Vec
                     d.insert("content_type".into(), Value::Str(ctype));
                     d.insert("size".into(),         Value::Int(content.len() as i64));
                     d.insert("tmp_path".into(),     Value::Str(tmp.to_string_lossy().into_owned()));
-                    files.push(Value::Dict(d));
+                    files.push(Value::dict(d));
                 }
             }
             // Campo de texto normal.
@@ -3844,7 +3859,7 @@ pub fn value_to_eval(v: Value) -> crate::eval_value::EvalValue {
             // pre-reservar evita re-hashes en tablas grandes; IndexMap→IndexMap
             // preserva el ORDEN de inserción de las claves end-to-end
             let mut m = indexmap::IndexMap::with_capacity(map.len());
-            for (k, v) in map { m.insert(k, value_to_eval(v)); }
+            for (k, v) in Rc::unwrap_or_clone(map) { m.insert(k, value_to_eval(v)); }
             E::Dict(m)
         }
         _ => E::Null,
@@ -3865,7 +3880,7 @@ pub fn eval_to_value(e: crate::eval_value::EvalValue) -> Value {
         E::Dict(map)   => {
             let mut m = indexmap::IndexMap::with_capacity(map.len());
             for (k, v) in map { m.insert(k, eval_to_value(v)); }
-            Value::Dict(m)
+            Value::dict(m)
         }
         _ => Value::Null,
     }

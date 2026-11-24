@@ -62,6 +62,13 @@ Path: an error value with fields (`err.message`, `err.kind`, `err.code`,
 SQLSTATE, `net` with the status, and Orion code raises with `error("...")`
 or `error({ ... })`.
 
+## Nested dict assignment is silently lost
+
+`s["k"]["n"] = 9` changes a copy of the inner dict and
+throws it away: `s` keeps the old value, with no error, in the interpreter
+and in the JIT. Since dicts are values, the write has to go back up the
+chain: write the inner dict, then store it into `s["k"]`, then into `s`.
+
 ## What every web app rewrites on top of `router`
 
 All of `comercio/backend/base/http.orx` is code any API repeats: reading the

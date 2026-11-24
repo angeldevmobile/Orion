@@ -11,6 +11,11 @@ formato AAAA-MM-DD.
   was loaded at every start and its unload alone cost ~70 ms at exit, GUI or
   not. It is now delay-loaded (with `uiautomationcore.dll`): only scripts
   that use `gui` load it.
+- **`d[k] = v` no longer copies the whole dict** in the interpreter. Each
+  write copied it, so filling a dict was quadratic: 20,000 inserts took
+  34.9 s and now take 21.7 ms. Dicts are still values (`b = a` then
+  `b["x"] = 2` leaves `a` as it was): they are shared until written, and a
+  write copies only when another name still holds the dict.
 
 ### Fixed
 - **`x.field = v` broke the JIT.** Any attribute assignment on a variable

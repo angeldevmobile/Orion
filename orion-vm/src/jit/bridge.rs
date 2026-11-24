@@ -139,7 +139,7 @@ pub fn orion_to_value(ptr: i64) -> Value {
                     }
                     map.insert(k.clone(), orion_to_value(*p));
                 }
-                Value::Dict(map)
+                Value::dict(map)
             }
             _ => Value::Null,
         }
