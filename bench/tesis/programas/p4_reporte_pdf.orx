@@ -1,0 +1,42 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "csv"
+use "pdf"
+
+-- P4: totals sales per branch and product, and writes them as a PDF report.
+total = {}
+cantidad = {}
+por_producto = {}
+for v in csv.read("ventas.csv") {
+    a = v["agencia"]
+    m = float(v["monto"])
+    if total.has_key(a) {
+        total[a] = total[a] + m
+        cantidad[a] = cantidad[a] + 1
+    } else {
+        total[a] = m
+        cantidad[a] = 1
+    }
+    clave = "${a} / ${v["producto"]}"
+    if por_producto.has_key(clave) {
+        por_producto[clave] = por_producto[clave] + m
+    } else {
+        por_producto[clave] = m
+    }
+}
+
+filas = [["Agencia", "Operaciones", "Total (S/)", "Promedio (S/)"]]
+general = 0.0
+for a in keys(total) {
+    filas.push([a, str(cantidad[a]), str(round(total[a], 2)), str(round(total[a] / cantidad[a], 2))])
+    general = general + total[a]
+}
+filas.push(["Total", "", str(round(general, 2)), ""])
+detalle = [["Agencia / producto", "Total (S/)"]]
+for k in keys(por_producto) {
+    detalle.push([k, str(round(por_producto[k], 2))])
+}
+
+pdf.report("out_p4_ventas_agencia.pdf", "Ventas por agencia", filas)
+pdf.report("out_p4_ventas_producto.pdf", "Ventas por agencia y producto", detalle)
+show "agencias=${len(total)} combinaciones=${len(por_producto)} total=${round(general, 2)} paginas=${pdf.pages("out_p4_ventas_producto.pdf")}"

@@ -1,0 +1,24 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "csv"
+use "db"
+
+-- P3: loads transactions into SQLite in one transaction and totals each account.
+base = "p3.db"
+db.exec(base, "DROP TABLE IF EXISTS movimiento")
+db.exec(base, "CREATE TABLE movimiento (id TEXT PRIMARY KEY, cuenta TEXT, mes TEXT, importe REAL)")
+
+filas = []
+for t in csv.read("transacciones.csv") {
+    importe = float(t["monto"])
+    if t["tipo"] == "cargo" {
+        importe = -importe
+    }
+    filas.push([t["id"], t["cuenta"], str(t["fecha"])[0:7], importe])
+}
+cargadas = db.copy(base, "movimiento", ["id", "cuenta", "mes", "importe"], filas)
+
+saldos = db.query(base, "SELECT cuenta, COUNT(*) AS movimientos, ROUND(SUM(importe), 2) AS saldo FROM movimiento GROUP BY cuenta ORDER BY cuenta")
+csv.write("out_p3_saldos.csv", saldos)
+total = db.first(base, "SELECT ROUND(SUM(importe), 2) AS total FROM movimiento")
+show "cargadas=${cargadas} cuentas=${len(saldos)} total=${total["total"]}"

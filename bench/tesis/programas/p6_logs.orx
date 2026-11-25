@@ -1,0 +1,49 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "fs"
+use "regex"
+
+-- P6: pulls fields out of an application log and counts events per level and hour.
+patron = "^\\S+ (\\d{2}):\\d{2}:\\d{2} \\[(\\w+)\\] modulo=(\\w+) usuario=\\S+ ms=(\\d+)"
+por_nivel = {}
+por_hora = {}
+lento_modulo = {}
+leidas = 0
+descartadas = 0
+for linea in fs.read("app.log").lines() {
+    g = regex.groups(linea, patron)
+    if g == null {
+        descartadas += 1
+    } else {
+        leidas += 1
+        hora = g[0]
+        nivel = g[1]
+        if por_nivel.has_key(nivel) {
+            por_nivel[nivel] = por_nivel[nivel] + 1
+        } else {
+            por_nivel[nivel] = 1
+        }
+        clave = "${hora} ${nivel}"
+        if por_hora.has_key(clave) {
+            por_hora[clave] = por_hora[clave] + 1
+        } else {
+            por_hora[clave] = 1
+        }
+        if int(g[3]) > 500 {
+            m = g[2]
+            if lento_modulo.has_key(m) {
+                lento_modulo[m] = lento_modulo[m] + 1
+            } else {
+                lento_modulo[m] = 1
+            }
+        }
+    }
+}
+
+filas = ["hora,nivel,eventos"]
+for k in keys(por_hora) {
+    partes = k.split(" ")
+    filas.push("${partes[0]},${partes[1]},${por_hora[k]}")
+}
+fs.write("out_p6_por_hora.csv", filas.join("\n") + "\n")
+show "leidas=${leidas} descartadas=${descartadas} niveles=${por_nivel} lentas=${lento_modulo}"
