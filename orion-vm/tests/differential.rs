@@ -1394,3 +1394,17 @@ fn diff_dict_conteo_grande() {
     assert_vm_jit_match(DICT_CONTEO);
     assert_jit_nativo(DICT_CONTEO);
 }
+#[test]
+fn diff_list_contains_compara_tipo_y_valor() {
+    // The JIT compared printed text: `["18"].contains(18)` gave yes.
+    let src = "p = [\"6\", \"18\"]\nshow p.contains(18)\nshow p.contains(\"18\")\nq = [6, 18]\nshow q.contains(18)\nshow q.contains(18.0)\n";
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
+#[test]
+fn diff_string_lines() {
+    // The type checker accepted `.lines()`, the interpreter had no such method.
+    let src = "t = \"a\\nb\\r\\nc\\n\"\nshow t.lines()\nshow len(lines(t))\n";
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}

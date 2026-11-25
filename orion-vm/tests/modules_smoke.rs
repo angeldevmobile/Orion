@@ -62,6 +62,22 @@ fn smoke_regex() {
 }
 
 #[test]
+fn smoke_regex_cache_no_mezcla_patrones() {
+    // Compiled patterns are cached: each call must still use its own pattern.
+    for _ in 0..3 {
+        assert!(as_bool(call("regex", "is_match", vec![s("abc"), s(r"^[a-z]+$")])));
+        assert!(!as_bool(call("regex", "is_match", vec![s("abc"), s(r"^\d+$")])));
+    }
+    // More patterns than the cache holds: it starts over and keeps working.
+    for k in 0..300 {
+        let p = format!("^x{{{k}}}$");
+        assert!(as_bool(call("regex", "is_match", vec![s(&"x".repeat(k)), s(&p)])), "patron {p}");
+    }
+    let err = modules::call("regex", "is_match", vec![s("a"), s("(")]).expect_err("patron invalido");
+    assert!(err.contains("invalid pattern"), "{err}");
+}
+
+#[test]
 fn smoke_excel_stats() {
     let row = |x: i64| {
         let mut m = HashMap::new();
@@ -370,6 +386,17 @@ fn smoke_csv_roundtrip() {
     assert!(ok("csv", "write", vec![s(&path), rows]), "csv.write");
     let read = call("csv", "read", vec![s(&path)]);
     assert_eq!(list_len(read), 2, "csv.read debe ver 2 filas");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn smoke_csv_write_lista_vacia() {
+    // A batch with no rows writes an empty file; it used to be an error.
+    let mut p = std::env::temp_dir();
+    p.push(format!("orion_smoke_csv_vacio_{}.csv", std::process::id()));
+    let path = p.to_str().unwrap().to_string();
+    assert!(ok("csv", "write", vec![s(&path), EvalValue::List(vec![])]), "csv.write []");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     let _ = std::fs::remove_file(&path);
 }
 

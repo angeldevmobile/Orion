@@ -62,6 +62,23 @@ Path: an error value with fields (`err.message`, `err.kind`, `err.code`,
 SQLSTATE, `net` with the status, and Orion code raises with `error("...")`
 or `error({ ... })`.
 
+## `excel.write` decides the look
+
+`excel.write` paints the header bold, white on blue (`0x2D5F8A`) and sets
+every column to width 18. The developer can't change or turn that off, and
+design is the developer's choice. Path: plain header by default, and an
+`opts` dict (header format, widths) like `excel.write_styled` already takes.
+
+## PDFs carry an invalid date
+
+Every PDF made by `pdf.create`/`report`/`build` writes `/CreationDate
+(D:2026November25033012+00'00')`: `printpdf` 0.6 formats `time::Month` with
+`{:02}`, which prints the month name. PDF wants `D:20261125...`; readers that
+validate it show no date or reject the metadata. Each file also gets the
+current time and a random `/ID`, so two runs never give the same bytes. Path:
+after `save`, rewrite the Info dates (and the XMP ones) with `lopdf`, and
+honour `SOURCE_DATE_EPOCH` for reproducible output.
+
 ## Nested dict assignment is silently lost
 
 `s["k"]["n"] = 9` changes a copy of the inner dict and

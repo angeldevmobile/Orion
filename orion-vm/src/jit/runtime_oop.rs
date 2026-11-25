@@ -367,6 +367,12 @@ unsafe fn call_method_str(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
             let raw = Box::into_raw(Box::new(parts)) as i64;
             alloc_val(TAG_LIST, raw, 0.0)
         }
+        "lines" => {
+            let parts: Vec<i64> = s.lines()
+                .map(|p| alloc_val(TAG_STR, string_to_cptr(p.to_string()), 0.0))
+                .collect();
+            alloc_val(TAG_LIST, Box::into_raw(Box::new(parts)) as i64, 0.0)
+        }
         "replace" => {
             let from = args.first().map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
             let to   = args.get(1).map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
@@ -458,9 +464,9 @@ unsafe fn call_method_list(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
             alloc_val(TAG_LIST, data_i, 0.0)
         }
         "contains" => {
+            // Same equality as the VM: `["18"].contains(18)` is no.
             if let Some(&item_ptr) = args.first() {
-                let target = val_to_display(&decode_val(item_ptr));
-                let found = items.iter().any(|&p| val_to_display(&decode_val(p)) == target);
+                let found = items.iter().any(|&p| super::runtime::jit_vals_strict_eq(p, item_ptr));
                 alloc_val(TAG_BOOL, if found { 1 } else { 0 }, 0.0)
             } else {
                 alloc_val(TAG_BOOL, 0, 0.0)

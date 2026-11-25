@@ -88,7 +88,8 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
             // dict, y en orden alfabético).
             let headers = match rows.first() {
                 Some(EvalValue::Dict(_)) => crate::modules::excel_mod::collect_headers(&rows),
-                Some(EvalValue::List(_)) => vec![],
+                // No rows: an empty file, not an error (a batch can have none).
+                Some(EvalValue::List(_)) | None => vec![],
                 _ => return Err("csv.write: the data must be a list of dicts or lists".into()),
             };
 

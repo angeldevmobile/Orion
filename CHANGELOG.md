@@ -24,8 +24,23 @@ formato AAAA-MM-DD.
   when a second place keeps it (another variable, a list, an argument, a
   `return`), and only then does a write copy it. `has_key`, `contains`,
   `keys` and `values` on a dict no longer go through the interpreter.
+- **`regex` compiles each pattern once.** Every call compiled it again, and a
+  pattern with `\d` or `\w` takes ~2 ms to compile: reading a 1,000-line log
+  with `regex.groups` took 2.0 s and now takes 0.11 s (100,000 lines: ~200 s
+  to 5.3 s). The last 256 patterns stay compiled.
+
+### Added
+- **`text.lines()` and `lines(text)`** split on `\n` or `\r\n`, with no empty
+  item after a final newline. The type checker and the JIT already accepted
+  them, but the interpreter said "has no method 'lines'".
 
 ### Fixed
+- **`list.contains(x)` in the JIT compared printed text**, so
+  `["18"].contains(18)` and `[18].contains(18.0)` gave `yes` where the
+  interpreter says `no`. It now uses the interpreter's equality.
+- **`csv.write(path, [])` was an error** ("the data must be a list of dicts
+  or lists"). It now writes an empty file, so a batch with no rows to export
+  does not stop the script.
 - **`x.field = v` broke the JIT.** Any attribute assignment on a variable
   (`d.total = 0`, `p.x = 5`, or `v.state = ...` inside a `for`) made the
   whole program fail to compile ("StoreVar: pila vacía") and fall back to the

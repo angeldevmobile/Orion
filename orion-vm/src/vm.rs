@@ -980,6 +980,8 @@ impl VM {
                                 };
                                 Value::list(parts)
                             }
+                            // Splits on \n or \r\n, with no empty item after a final newline.
+                            "lines" => Value::list(s.lines().map(|l| Value::Str(l.to_string())).collect()),
                             "replace" => {
                                 let mut it = args.into_iter();
                                 let from = it.next().ok_or("string.replace() expects 2 arguments")?;
@@ -3066,6 +3068,11 @@ impl VM {
                     _ => Err("split(): expects two strings".to_string()),
                 }
             }
+            "lines" => match args.into_iter().next() {
+                Some(Value::Str(text)) => Ok(Some(Value::list(
+                    text.lines().map(|l| Value::Str(l.to_string())).collect()))),
+                _ => Err("lines(): expects a string".to_string()),
+            },
             "join" => {
                 let mut it = args.into_iter();
                 let list = it.next().ok_or("join() expects 2 arguments")?;
