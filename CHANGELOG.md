@@ -30,6 +30,11 @@ formato AAAA-MM-DD.
   410 ms in the interpreter. `str`, `int`, `float` and `round` on numbers and
   strings now run directly, and the other builtins reuse one VM per thread:
   the same loop takes ~210 ms.
+- **Module calls from the JIT convert values once.** Arguments and results
+  went from the JIT's values to the interpreter's and then to the modules',
+  and back the same way. With 100,000 rows `csv.write` goes from 0.98 s to
+  0.52 s (as in the interpreter) and `json.parse` from 0.65 s to 0.37 s
+  (the interpreter: 0.29 s; each JIT value is a heap allocation).
 - **`regex` compiles each pattern once.** Every call compiled it again, and a
   pattern with `\d` or `\w` takes ~2 ms to compile: reading a 1,000-line log
   with `regex.groups` took 2.0 s and now takes 0.11 s (100,000 lines: ~200 s

@@ -1455,3 +1455,19 @@ attempt {
     assert_vm_jit_match(src);
     assert_jit_nativo(src);
 }
+
+#[test]
+fn diff_valores_hacia_y_desde_modulos() {
+    // The JIT converts straight to the modules' values: same results as the VM.
+    let src = r#"use "json"
+use "excel"
+d = json.parse("{\"a\": 1, \"b\": [1.5, true, null, \"x\"], \"c\": {\"d\": -7}}")
+show d
+show d["b"][1]
+show json.forge(d)
+show json.forge({n: 19.99d, lista: [1, [2, 3]], vacio: {}, nada: null, si: yes})
+show type(excel.f)
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}

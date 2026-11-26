@@ -200,7 +200,7 @@ pub extern "C" fn rt_get_attr(obj: i64, name_ptr: i64) -> i64 {
                 if let Some(marker) = map.get("__native_module__") {
                     let mod_name = val_to_display(&decode_val(*marker));
                     return match crate::modules::call(&mod_name, name, vec![]) {
-                        Ok(ev) => super::bridge::value_to_orion(&crate::vm::eval_to_value(ev)),
+                        Ok(ev) => super::bridge::eval_to_orion(ev),
                         Err(e) => fallar(e),
                     };
                 }
@@ -514,17 +514,15 @@ unsafe fn call_method_list(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
 //     Métodos builtin de Dict
 
 unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
-    use super::bridge::{call_vmfn, orion_to_value, value_to_orion, TAG_VMFN};
+    use super::bridge::{call_vmfn, eval_to_orion, orion_to_eval, TAG_VMFN};
     let entries = dict_ref(data_i);
     let name    = cstr_to_str(name_ptr);
 
     if let Some(marker) = entries.get("__native_module__") {
         let mod_name = val_to_display(&decode_val(*marker));
-        let vm_args: Vec<crate::value::Value> = args.iter().map(|&p| orion_to_value(p)).collect();
-        let eval_args: Vec<crate::eval_value::EvalValue> =
-            vm_args.into_iter().map(crate::vm::value_to_eval).collect();
+        let eval_args: Vec<crate::eval_value::EvalValue> = args.iter().map(|&p| orion_to_eval(p)).collect();
         return match crate::modules::call(&mod_name, name, eval_args) {
-            Ok(ev) => value_to_orion(&crate::vm::eval_to_value(ev)),
+            Ok(ev) => eval_to_orion(ev),
             Err(e) => { return fallar(format!("{}.{}: {}", mod_name, name, e)) }
         };
     }

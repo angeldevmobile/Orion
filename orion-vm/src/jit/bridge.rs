@@ -8,6 +8,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use crate::bytecode::{FunctionDef, ShapeDef};
+use crate::eval_value::EvalValue;
 use crate::instruction::Instruction;
 use crate::value::Value;
 use crate::vm::VM;
@@ -169,6 +170,58 @@ pub fn value_to_orion(v: &Value) -> i64 {
         // A module returned by a module (`excel.f`) stays usable as a module.
         Value::Module(name) => crate::jit::runtime::native_module_val(name),
         // Cierres, instancias, etc. no se puentean.
+        _ => alloc_val(TAG_NULL, 0, 0.0),
+    }
+}
+
+//     OrionVal ↔ EvalValue (stdlib modules)
+
+/// Same as `value_to_eval(orion_to_value(p))` in one pass: going through
+/// `Value` doubled the cost of passing 100k rows to csv/json/excel.
+pub fn orion_to_eval(ptr: i64) -> EvalValue {
+    unsafe {
+        let v = decode_val(ptr);
+        match v.tag {
+            TAG_INT => EvalValue::Int(v.data_i),
+            TAG_FLOAT => EvalValue::Float(v.data_f),
+            TAG_DECIMAL => EvalValue::Decimal(decimal_of(&v)),
+            TAG_BOOL => EvalValue::Bool(v.data_i != 0),
+            TAG_STR => EvalValue::Str(cstr_to_str(v.data_i).to_string()),
+            TAG_LIST => EvalValue::List((*(v.data_i as *const Vec<i64>)).iter().map(|&p| orion_to_eval(p)).collect()),
+            TAG_DICT => {
+                let map = dict_ref(v.data_i);
+                if let Some(marca) = map.get("__native_module__") {
+                    return EvalValue::Module(val_to_display(&decode_val(*marca)));
+                }
+                let mut m = IndexMap::with_capacity(map.len());
+                for (k, &p) in map {
+                    if decode_val(p).tag == TAG_VMFN { continue; }
+                    m.insert(k.clone(), orion_to_eval(p));
+                }
+                EvalValue::Dict(m)
+            }
+            _ => EvalValue::Null,
+        }
+    }
+}
+
+/// Same as `value_to_orion(&eval_to_value(e))` in one pass.
+pub fn eval_to_orion(e: EvalValue) -> i64 {
+    match e {
+        EvalValue::Int(n) => alloc_val(TAG_INT, n, 0.0),
+        EvalValue::Float(f) => alloc_val(TAG_FLOAT, 0, f),
+        EvalValue::Decimal(d) => alloc_decimal(d),
+        EvalValue::Bool(b) => alloc_val(TAG_BOOL, b as i64, 0.0),
+        EvalValue::Str(s) => alloc_val(TAG_STR, string_to_cptr(s), 0.0),
+        EvalValue::Module(name) => crate::jit::runtime::native_module_val(&name),
+        EvalValue::List(items) => {
+            // Not `into_iter().collect()`: it would reuse the EvalValue buffer
+            // (~10x bigger) for the i64s, and JIT lists are never freed.
+            let mut elems: Vec<i64> = Vec::with_capacity(items.len());
+            for item in items { elems.push(eval_to_orion(item)); }
+            alloc_val(TAG_LIST, Box::into_raw(Box::new(elems)) as i64, 0.0)
+        }
+        EvalValue::Dict(map) => alloc_dict(map.into_iter().map(|(k, v)| (k, eval_to_orion(v))).collect()),
         _ => alloc_val(TAG_NULL, 0, 0.0),
     }
 }
