@@ -32,6 +32,8 @@ pub struct ModuleCtx {
 thread_local! {
     /// Referencias a funciones de módulo: (contexto, nombre de la función).
     static VM_FN_REFS: RefCell<Vec<(Rc<ModuleCtx>, String)>> = RefCell::new(Vec::new());
+    /// The VM that runs bridged builtins (see `rt_call_builtin`).
+    static BUILTIN_VM: RefCell<Option<VM>> = const { RefCell::new(None) };
 }
 
 pub fn load_orx_module_jit(path: &str) -> i64 {
@@ -220,10 +222,46 @@ fn mutates_first_arg(name: &str) -> bool {
 
 /// Builtins de lista sobre el `Vec` del JIT, sin copiarlo a la VM (eso hacía
 /// cada `push` O(n)). Misma semántica que `VM::call_builtin`.
+/// str/int/float/round on ints, floats and strings, as `VM::call_builtin` does
+/// them; anything else (decimals, bad types) goes to the VM for its message.
+fn conversion_directa(name: &str, v: &OrionVal, args: &[i64]) -> Option<i64> {
+    let num = || match v.tag { TAG_INT => Some(v.data_i as f64), TAG_FLOAT => Some(v.data_f), _ => None };
+    match (name, args.len(), v.tag) {
+        ("str", 1, TAG_INT | TAG_FLOAT | TAG_STR | TAG_BOOL | TAG_NULL) =>
+            Some(alloc_val(TAG_STR, string_to_cptr(val_to_display(v)), 0.0)),
+        ("int", 1, TAG_INT) => Some(args[0]),
+        ("int", 1, TAG_FLOAT) => Some(alloc_val(TAG_INT, v.data_f as i64, 0.0)),
+        ("int", 1, TAG_STR) => {
+            let s = unsafe { cstr_to_str(v.data_i) };
+            Some(match s.parse::<i64>() {
+                Ok(n) => alloc_val(TAG_INT, n, 0.0),
+                Err(_) => fallar(format!("Cannot convert '{}' to int", s)),
+            })
+        }
+        ("float", 1, TAG_INT | TAG_FLOAT) => Some(alloc_val(TAG_FLOAT, 0, num()?)),
+        ("float", 1, TAG_STR) => {
+            let s = unsafe { cstr_to_str(v.data_i) };
+            Some(match s.parse::<f64>() {
+                Ok(f) => alloc_val(TAG_FLOAT, 0, f),
+                Err(_) => fallar(format!("Cannot convert '{}' to float", s)),
+            })
+        }
+        ("round", 1, TAG_INT | TAG_FLOAT) => Some(alloc_val(TAG_INT, num()?.round() as i64, 0.0)),
+        ("round", 2, TAG_INT | TAG_FLOAT) => {
+            let d = unsafe { decode_val(args[1]) };
+            let digits = match d.tag { TAG_INT => d.data_i, TAG_FLOAT => d.data_f as i64, _ => 0 };
+            let factor = 10_f64.powi(digits as i32);
+            Some(alloc_val(TAG_FLOAT, 0, (num()? * factor).round() / factor))
+        }
+        _ => None,
+    }
+}
+
 fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
     let primero = *args.first()?;
     let v = unsafe { decode_val(primero) };
     let null = || alloc_val(TAG_NULL, 0, 0.0);
+    if let Some(r) = conversion_directa(name, &v, args) { return Some(r); }
     match (v.tag, name, args.len()) {
         (TAG_STR, "len", 1) => {
             let n = unsafe { cstr_to_str(v.data_i) }.len();
@@ -289,14 +327,17 @@ pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
         None
     };
 
-    let mut vm = VM::new(
+    // One helper VM per thread: building one per call cost ~1 µs, more than most builtins.
+    // Taken out while in use, so a builtin that calls back in gets a fresh one.
+    let mut vm = BUILTIN_VM.with(|c| c.borrow_mut().take()).unwrap_or_else(|| VM::new(
         vec![Instruction::Halt],
         vec![0],
         IndexMap::new(),
         IndexMap::new(),
         IndexMap::new(),
-    );
+    ));
     let result = vm.call_builtin(&name, vm_args);
+    BUILTIN_VM.with(|c| *c.borrow_mut() = Some(vm));
 
     // Write-back: reflejar la mutación en el OrionVal-lista original.
     if let Some(Value::List(rc)) = list_handle {

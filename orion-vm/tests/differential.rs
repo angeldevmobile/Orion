@@ -1408,3 +1408,50 @@ fn diff_string_lines() {
     assert_vm_jit_match(src);
     assert_jit_nativo(src);
 }
+#[test]
+fn diff_conversiones_directas_del_jit() {
+    // str/int/float/round have their own path in the JIT: same results and errors.
+    let src = r#"show str(42)
+show str(-3.5)
+show str(1.0)
+show str(yes)
+show str(null)
+show str("hola")
+show str(140737488355328)
+show int(7)
+show int(-7.9)
+show int(7.9)
+show int("123")
+show int("-5")
+show int(140737488355328)
+show float(3)
+show float(2.5)
+show float("1e3")
+show float("-0.25")
+show round(2.5)
+show round(-2.5)
+show round(3.14159, 2)
+show round(7, 1)
+show round(1234.5678, -2)
+show round(2.675, 2.0)
+show round(1.5, "x")
+show float("nan") > 1.0
+attempt {
+    show int("12a")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show float("abc")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show round("x")
+} handle e {
+    show "error: ${e}"
+}
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}

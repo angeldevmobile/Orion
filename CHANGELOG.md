@@ -24,6 +24,12 @@ formato AAAA-MM-DD.
   when a second place keeps it (another variable, a list, an argument, a
   `return`), and only then does a write copy it. `has_key`, `contains`,
   `keys` and `values` on a dict no longer go through the interpreter.
+- **Builtins in the JIT no longer build an interpreter per call.** Every
+  `round`, `int`, `float`, `str`, ... in `--jit`/`--build` created a whole VM
+  to run it, so a loop with 600,000 of them took 916 ms in the JIT against
+  410 ms in the interpreter. `str`, `int`, `float` and `round` on numbers and
+  strings now run directly, and the other builtins reuse one VM per thread:
+  the same loop takes ~210 ms.
 - **`regex` compiles each pattern once.** Every call compiled it again, and a
   pattern with `\d` or `\w` takes ~2 ms to compile: reading a 1,000-line log
   with `regex.groups` took 2.0 s and now takes 0.11 s (100,000 lines: ~200 s
@@ -35,6 +41,14 @@ formato AAAA-MM-DD.
   them, but the interpreter said "has no method 'lines'".
 
 ### Fixed
+- **Every PDF had an invalid date.** `printpdf` 0.6 wrote the month by
+  name (`/CreationDate(D:2026November25...)`) where PDF wants
+  `D:20261125...`. Orion now writes it right, and with `SOURCE_DATE_EPOCH`
+  set the date and the document ID are fixed, so the same input gives the
+  same file (reproducible reports).
+- **`excel.write` and `excel.write_multi` imposed a look**: a bold, white on
+  blue header and every column 18 wide, with no way to change it. They now
+  write plain cells; `excel.write_styled` is there for formats.
 - **`list.contains(x)` in the JIT compared printed text**, so
   `["18"].contains(18)` and `[18].contains(18.0)` gave `yes` where the
   interpreter says `no`. It now uses the interpreter's equality.

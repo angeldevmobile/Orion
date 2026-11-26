@@ -508,6 +508,31 @@ fn smoke_pdf() {
 }
 
 #[test]
+fn smoke_pdf_fecha_valida_y_reproducible() {
+    // printpdf wrote the month by name (D:2026November25...), not a valid PDF date.
+    let ruta = |n: &str| {
+        let mut p = std::env::temp_dir();
+        p.push(format!("orion_smoke_fecha_{n}_{}.pdf", std::process::id()));
+        p.to_str().unwrap().to_string()
+    };
+    let filas = || EvalValue::List(vec![
+        EvalValue::List(vec![s("agencia"), s("total")]),
+        EvalValue::List(vec![s("Lima"), s("10.50")]),
+    ]);
+    let (a, b) = (ruta("a"), ruta("b"));
+    std::env::set_var("SOURCE_DATE_EPOCH", "1764000000");
+    assert!(ok("pdf", "report", vec![s(&a), s("Ventas"), filas()]), "pdf.report a");
+    assert!(ok("pdf", "report", vec![s(&b), s("Ventas"), filas()]), "pdf.report b");
+    std::env::remove_var("SOURCE_DATE_EPOCH");
+    let (ba, bb) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let texto = String::from_utf8_lossy(&ba);
+    assert!(texto.contains("/CreationDate(D:20251124160000+00'00')"), "fecha: {texto}");
+    assert_eq!(ba, bb, "con SOURCE_DATE_EPOCH el PDF sale igual byte a byte");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
+
+#[test]
 fn smoke_watch_stat() {
     let mut p = std::env::temp_dir();
     p.push(format!("orion_smoke_watch_{}.txt", std::process::id()));
