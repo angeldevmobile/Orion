@@ -1,0 +1,5 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+
+-- C0: does nothing; gives the cost of starting a process and the resolution.
+show "ok"

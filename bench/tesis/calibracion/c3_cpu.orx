@@ -1,0 +1,14 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+
+-- C3: arithmetic only, no I/O; CPU time should match execution time.
+fn trabajo(n) {
+    total = 0
+    i = 0
+    while i < n {
+        total = (total + i * 7) % 1000003
+        i = i + 1
+    }
+    return total
+}
+show trabajo(5000000)

@@ -1,0 +1,6 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+
+-- C1: holds one 100 MB string; peak memory should rise by about 100 MB over C0.
+s = "x".repeat(100000000)
+show "ok"
