@@ -30,6 +30,13 @@ formato AAAA-MM-DD.
   410 ms in the interpreter. `str`, `int`, `float` and `round` on numbers and
   strings now run directly, and the other builtins reuse one VM per thread:
   the same loop takes ~210 ms.
+- **Native executables (`--build`) exit ~60 ms sooner on Windows.** The
+  link of `orion --build` lacked the `/DELAYLOAD` of `opengl32.dll` that
+  `orion` itself has, so every executable loaded it and paid its unload at
+  exit: an empty program took 81 ms and now takes 20 ms.
+- **A string in the JIT took twice its size.** Adding the closing `\0`
+  doubled a full buffer, and JIT strings are never freed: a 100 MB string
+  held 200 MB. It now holds 105 MB, like the interpreter.
 - **Module calls from the JIT convert values once.** Arguments and results
   went from the JIT's values to the interpreter's and then to the modules',
   and back the same way. With 100,000 rows `csv.write` goes from 0.98 s to

@@ -266,6 +266,12 @@ fn detect_linker(obj: &Path, lib: &Path, out: &Path) -> (String, Vec<String>, Ve
             for l in WINDOWS_SYSTEM_LIBS {
                 args.push(format!("/DEFAULTLIB:{l}.lib"));
             }
+            // As build.rs does for `orion`: unloading opengl32.dll cost ~60 ms at
+            // every exit of a native executable, GUI or not.
+            for dll in ["opengl32.dll", "uiautomationcore.dll"] {
+                args.push(format!("/DELAYLOAD:{dll}"));
+            }
+            args.push("delayimp.lib".to_string());
             args
         };
         let base = vec![obj_s.clone(), lib_s.clone()];

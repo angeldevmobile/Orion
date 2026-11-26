@@ -138,6 +138,9 @@ pub(crate) unsafe fn cstr_to_str(ptr: i64) -> &'static str {
 
 pub(crate) fn string_to_cptr(s: String) -> i64 {
     let mut bytes = s.into_bytes();
+    // Exactly one more byte: a plain push doubles a full buffer, and a 100 MB
+    // string held 200 MB (JIT strings are never freed).
+    bytes.reserve_exact(1);
     bytes.push(0);
     let boxed = bytes.into_boxed_slice();
     Box::into_raw(boxed) as *mut u8 as i64
