@@ -46,6 +46,19 @@ formato AAAA-MM-DD.
   them, but the interpreter said "has no method 'lines'".
 
 ### Fixed
+- **`math` had no functions in the JIT.** `math.sqrt(x)`, `math.pow`,
+  `math.factorial`... failed with "Dict has no method" under `--jit` and
+  `--build`; only the constants were there. The JIT now uses the
+  interpreter's math functions.
+- **`factorial(21)` and up gave a wrong number** (the multiplication
+  wrapped). It is now an error: "factorial(21) does not fit in an int".
+- **`"x".repeat(-1)` aborted the process** (the count became a huge number),
+  and in the JIT a non-int count was taken as 1. Both engines now raise
+  "string.repeat() expects a non-negative int".
+- **`factorial`, `is_empty`, `get` and `repeat` as functions** were accepted
+  by the type checker and the JIT but missing in the interpreter ("Function
+  'get' is not defined"). They now exist: `get(dict, key, default?)`,
+  `get(list, index, default?)`, `repeat(text, n)`.
 - **Every PDF had an invalid date.** `printpdf` 0.6 wrote the month by
   name (`/CreationDate(D:2026November25...)`) where PDF wants
   `D:20261125...`. Orion now writes it right, and with `SOURCE_DATE_EPOCH`

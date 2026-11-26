@@ -361,6 +361,19 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
     }
 }
 
+/// `math.f(args)` through the VM's math functions, on the helper VM.
+pub fn call_math(fname: &str, args: &[i64]) -> i64 {
+    let vm_args: Vec<Value> = args.iter().map(|&p| orion_to_value(p)).collect();
+    let vm = BUILTIN_VM.with(|c| c.borrow_mut().take()).unwrap_or_else(|| VM::new(
+        vec![Instruction::Halt], vec![0], IndexMap::new(), IndexMap::new(), IndexMap::new()));
+    let r = vm.call_math_builtin(fname, vm_args);
+    BUILTIN_VM.with(|c| *c.borrow_mut() = Some(vm));
+    match r {
+        Ok(v) => value_to_orion(&v),
+        Err(e) => fallar(e),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
     let name = unsafe { cstr_to_str(name_ptr) };

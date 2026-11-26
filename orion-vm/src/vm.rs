@@ -1010,13 +1010,11 @@ impl VM {
                                 let sliced: String = s.chars().skip(start).take(end - start).collect();
                                 Value::Str(sliced)
                             }
-                            "repeat" => {
-                                let n = match args.into_iter().next() {
-                                    Some(Value::Int(n)) => n as usize,
-                                    _ => return Err("string.repeat() expects an int".to_string()),
-                                };
-                                Value::Str(s.repeat(n))
-                            }
+                            // A negative count was cast to a huge usize and aborted the process.
+                            "repeat" => match args.into_iter().next() {
+                                Some(Value::Int(n)) if n >= 0 => Value::Str(s.repeat(n as usize)),
+                                _ => return Err("string.repeat() expects a non-negative int".to_string()),
+                            },
                             "to_int" | "parse_int" => {
                                 match s.trim().parse::<i64>() {
                                     Ok(n) => Value::Int(n),
@@ -1842,38 +1840,9 @@ impl VM {
         ns.insert("PHI".to_string(), Value::Float(1.6180339887498948));
         ns.insert("INF".to_string(), Value::Float(f64::INFINITY));
 
-        // Registrar funciones builtin en self.functions
-        let math_fns: &[(&str, &[&str])] = &[
-            ("sqrt",     &["x"]),
-            ("abs",      &["x"]),
-            ("floor",    &["x"]),
-            ("ceil",     &["x"]),
-            ("round",    &["x"]),
-            ("sin",      &["x"]),
-            ("cos",      &["x"]),
-            ("tan",      &["x"]),
-            ("log",      &["x"]),
-            ("log10",    &["x"]),
-            ("log2",     &["x"]),
-            ("exp",      &["x"]),
-            ("pow",      &["a", "b"]),
-            ("max",      &["a", "b"]),
-            ("min",      &["a", "b"]),
-            ("clamp",    &["x", "lo", "hi"]),
-            ("factorial",&["n"]),
-            ("sign",     &["x"]),
-            ("degrees",  &["r"]),
-            ("radians",  &["d"]),
-            ("hypot",    &["a", "b"]),
-            ("rand",     &[]),
-            ("randint",  &["a", "b"]),
-        ];
-
-        for (fname, _params) in math_fns {
-            let key = format!("__math__{}", fname);
-            ns.insert(fname.to_string(), Value::Str(key.clone()));
-            // Registrar función con un body especial: usamos la instrucción Call con nombre especial
-            // La VM resolverá __math__X directamente en call_value / Call handler
+        // Each function is a "__math__name" marker that call_value resolves.
+        for fname in MATH_FNS {
+            ns.insert(fname.to_string(), Value::Str(format!("__math__{fname}")));
         }
 
 
@@ -1951,7 +1920,7 @@ impl VM {
     }
 
     /// Dispatch de funciones math builtin
-    fn call_math_builtin(&self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+    pub(crate) fn call_math_builtin(&self, name: &str, args: Vec<Value>) -> Result<Value, String> {
         fn to_f64(v: &Value) -> Result<f64, String> {
             match v {
                 Value::Float(f) => Ok(*f),
@@ -2004,9 +1973,7 @@ impl VM {
             "factorial" => {
                 let n = match &args[0] { Value::Int(i) => *i, _ => to_f64(&args[0])? as i64 };
                 if n < 0 { return Err("factorial de negativo".into()); }
-                let mut r: i64 = 1;
-                for i in 2..=n { r *= i; }
-                Ok(Value::Int(r))
+                factorial_exacto(n).map(Value::Int)
             }
             "sign"      => {
                 let f = to_f64(&args[0])?;
@@ -3032,6 +2999,38 @@ impl VM {
                     _ => Err("has_key(): expects a dict".to_string()),
                 }
             }
+            // The JIT and the type checker announced these; the VM had only the methods.
+            "is_empty" => match args.into_iter().next() {
+                Some(Value::List(v)) => Ok(Some(Value::Bool(v.borrow().is_empty()))),
+                Some(Value::Str(s))  => Ok(Some(Value::Bool(s.trim().is_empty()))),
+                Some(Value::Dict(m)) => Ok(Some(Value::Bool(m.is_empty()))),
+                _ => Err("is_empty(): expects a list, string or dict".to_string()),
+            },
+            "get" => {
+                let mut it = args.into_iter();
+                let (cont, key) = (it.next(), it.next());
+                let default = it.next().unwrap_or(Value::Null);
+                match (cont, key) {
+                    (Some(Value::Dict(m)), Some(k)) => Ok(Some(m.get(&k.to_string()).cloned().unwrap_or(default))),
+                    (Some(Value::List(v)), Some(Value::Int(i))) => {
+                        let v = v.borrow();
+                        let idx = if i < 0 { v.len() as i64 + i } else { i };
+                        Ok(Some(usize::try_from(idx).ok().and_then(|i| v.get(i).cloned()).unwrap_or(default)))
+                    }
+                    _ => Err("get(): expects (dict, key) or (list, index)".to_string()),
+                }
+            }
+            "repeat" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(s)), Some(Value::Int(n))) if n >= 0 => Ok(Some(Value::Str(s.repeat(n as usize)))),
+                    _ => Err("repeat(): expects (string, non-negative int)".to_string()),
+                }
+            }
+            "factorial" => match args.into_iter().next() {
+                Some(Value::Int(n)) if n >= 0 => factorial_exacto(n).map(|r| Some(Value::Int(r))),
+                _ => Err("factorial(): expects a non-negative int".to_string()),
+            },
             //    Strings                                                      
             "upper" => {
                 let val = args.into_iter().next().ok_or("upper() expects one argument")?;
@@ -3850,6 +3849,19 @@ fn url_decode(s: &str, plus_as_space: bool) -> String {
 }
 
 //     Bridge Value ↔ EvalValue (para módulos stdlib en el bytecode VM)
+
+/// Functions of the `math` module; the JIT builds the same namespace.
+pub(crate) const MATH_FNS: [&str; 23] = [
+    "sqrt", "abs", "floor", "ceil", "round", "sin", "cos", "tan", "log", "log10", "log2",
+    "exp", "pow", "max", "min", "clamp", "factorial", "sign", "degrees", "radians", "hypot",
+    "rand", "randint",
+];
+
+/// n! for n >= 0, or an error past i64 (21! overflowed silently in release).
+fn factorial_exacto(n: i64) -> Result<i64, String> {
+    (2..=n).try_fold(1i64, |r, i| r.checked_mul(i))
+        .ok_or_else(|| format!("factorial({n}) does not fit in an int"))
+}
 
 pub fn value_to_eval(v: Value) -> crate::eval_value::EvalValue {
     use crate::eval_value::EvalValue as E;

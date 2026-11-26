@@ -378,10 +378,12 @@ unsafe fn call_method_str(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
             let to   = args.get(1).map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
             alloc_val(TAG_STR, string_to_cptr(s.replace(&from as &str, &to)), 0.0)
         }
-        "repeat" => {
-            let n = args.first().map(|&p| { let v = decode_val(p); if v.tag == TAG_INT { v.data_i as usize } else { 1 } }).unwrap_or(1);
-            alloc_val(TAG_STR, string_to_cptr(s.repeat(n)), 0.0)
-        }
+        // Same rule and message as the VM (a non-int used to count as 1).
+        "repeat" => match args.first().map(|&p| decode_val(p)) {
+            Some(v) if v.tag == TAG_INT && v.data_i >= 0 =>
+                alloc_val(TAG_STR, string_to_cptr(s.repeat(v.data_i as usize)), 0.0),
+            _ => fallar("string.repeat() expects a non-negative int"),
+        },
         "slice" => {
             let start = args.first().map(|&p| { let v = decode_val(p); if v.tag == TAG_INT { v.data_i as usize } else { 0 } }).unwrap_or(0);
             let end   = args.get(1).map(|&p| { let v = decode_val(p); if v.tag == TAG_INT { v.data_i as usize } else { s.chars().count() } }).unwrap_or(s.chars().count());
@@ -530,8 +532,15 @@ unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
     // Una función definida en el dict (namespace de paquete `.orx`) tiene
     // prioridad sobre los métodos nativos de dict del mismo nombre.
     if let Some(v) = entries.get(name) {
-        if decode_val(*v).tag == TAG_VMFN {
-            return call_vmfn(decode_val(*v).data_i, args);
+        let v = decode_val(*v);
+        if v.tag == TAG_VMFN {
+            return call_vmfn(v.data_i, args);
+        }
+        // `math.sqrt(x)`: the VM's math code (the JIT's math had only constants).
+        if v.tag == TAG_STR {
+            if let Some(f) = cstr_to_str(v.data_i).strip_prefix("__math__") {
+                return super::bridge::call_math(f, args);
+            }
         }
     }
 

@@ -853,7 +853,13 @@ pub extern "C" fn rt_use_module(path_ptr: i64) -> i64 {
                 use std::f64::consts;
                 let consts = [("PI", consts::PI), ("E", consts::E), ("TAU", consts::TAU),
                               ("PHI", 1.618_033_988_749_895), ("INF", f64::INFINITY)];
-                alloc_dict(consts.iter().map(|&(k, f)| (k.to_string(), alloc_val(TAG_FLOAT, 0, f))).collect())
+                let mut ns: JitDict = consts.iter()
+                    .map(|&(k, f)| (k.to_string(), alloc_val(TAG_FLOAT, 0, f))).collect();
+                // Same markers as the VM's namespace: call_method_dict runs them there.
+                for f in crate::vm::MATH_FNS {
+                    ns.insert(f.to_string(), alloc_val(TAG_STR, string_to_cptr(format!("__math__{f}")), 0.0));
+                }
+                alloc_dict(ns)
             }
             // Módulos nativos Rust (fs, json, random, datetime, ...) → marcador Module.
             name if crate::modules::is_known_module(name) => native_module_val(name),

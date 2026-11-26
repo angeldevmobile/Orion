@@ -62,6 +62,22 @@ Path: an error value with fields (`err.message`, `err.kind`, `err.code`,
 SQLSTATE, `net` with the status, and Orion code raises with `error("...")`
 or `error({ ... })`.
 
+## The type checker knows builtins that don't exist
+
+`typechecker::is_builtin` lists 35 global functions the runtime doesn't
+have: `print`, `list`, `dict`, `items`, `remove`, `map`, `filter`,
+`reduce`, `zip`, `enumerate`, `find`, `format`, `parse`, `sleep`,
+`parse_int`, `parse_float`, `to_int`, `to_float`, `sign`, `clamp`, `hypot`,
+`sin`, `cos`, `tan`, `exp`, `log`, `log2`, `log10`, `degrees`, `radians`,
+`rand`, `randint`, `index_of`, `trim_start`, `trim_end`. Many exist as a
+method (`s.index_of(x)`) or in `math`. `orion check` gives no warning and
+the program fails when it runs ("Function 'zip' is not defined"). Path:
+keep only real builtins in the list (a test that calls each one, like
+`builtins_registry_sync` does for modules), or add the useful ones.
+
+Also: `math.sqrt("x")` says `Expected a number, found Str("x")`, Rust's
+debug text; it should say `math.sqrt(): expects a number, got str`.
+
 ## Nested dict assignment is silently lost
 
 `s["k"]["n"] = 9` changes a copy of the inner dict and

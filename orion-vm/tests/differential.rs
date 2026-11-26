@@ -1471,3 +1471,65 @@ show type(excel.f)
     assert_vm_jit_match(src);
     assert_jit_nativo(src);
 }
+#[test]
+fn diff_builtins_anunciados_y_math_en_el_jit() {
+    // factorial/is_empty/get/repeat were announced but missing; math had no functions in the JIT.
+    let src = r#"use "math"
+show factorial(0)
+show factorial(5)
+show factorial(20)
+show math.factorial(20)
+show is_empty([])
+show is_empty("  ")
+show is_empty({a: 1})
+show get({a: 1}, "a")
+show get({a: 1}, "b")
+show get({a: 1}, "b", 7)
+show get([10, 20], 1)
+show get([10, 20], -1)
+show get([10, 20], 5, "no")
+show repeat("ab", 3)
+show "ab".repeat(2)
+show len(repeat("x", 0))
+attempt {
+    show factorial(21)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show math.factorial(25)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show "x".repeat(-1)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show "x".repeat("3")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show repeat("x", -2)
+} handle e {
+    show "error: ${e}"
+}
+show math.sqrt(16)
+show math.pow(2, 10)
+show math.clamp(15, 0, 10)
+show math.hypot(3, 4)
+show math.sign(-3)
+show round(math.sin(1), 6)
+show math.PI
+show math.max(3, 9)
+attempt {
+    show math.sqrt("x")
+} handle e {
+    show "error: ${e}"
+}
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
