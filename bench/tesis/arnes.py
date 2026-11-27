@@ -170,6 +170,10 @@ def piloto(a):
                           **{k: r[k] for k in INDICADORES}, "codigo_salida": r["codigo_salida"],
                           "hash_salida": r["hash_salida"], "nativo": r["nativo"]})
         print(f"vez {vez + 1}/{a.veces}", flush=True)
+        # Same pauses as the experiment, or the pilot sizes it in other conditions.
+        if a.pausa and vez + 1 < a.veces:
+            time.sleep(a.pausa)
+    deriva(filas)
     escribir(RESULTADOS / "piloto.csv", filas)
 
     print("\nprograma tamaño modo         indicador          media      CV%   n_requerido")
@@ -299,6 +303,20 @@ def experimento(a):
 
 #     Helpers
 
+def deriva(filas):
+    """Speed of each pass relative to the whole run (large load), to see the
+    machine warming up: a steady rise means throttling, not the modes."""
+    medianas = {}
+    for f in filas:
+        medianas.setdefault((f["programa"], f["tamaño"], f["modo"]), []).append(f["t_ejecucion_ms"])
+    medianas = {k: statistics.median(v) for k, v in medianas.items()}
+    print("\nDeriva del equipo (carga larga, 1,00 = mediana de la corrida):")
+    for vez in sorted({f["vez"] for f in filas}):
+        xs = [f["t_ejecucion_ms"] / medianas[(f["programa"], f["tamaño"], f["modo"])]
+              for f in filas if f["vez"] == vez and f["tamaño"] == "larga"]
+        print(f"  vez {vez:2}: {statistics.median(xs):4.2f}")
+
+
 def redondear(x):
     return "" if x is None else round(x, 3)
 
@@ -322,6 +340,7 @@ def main():
     p = sub.add_parser("piloto")
     p.add_argument("--veces", type=int, default=10)
     p.add_argument("--semilla", type=int, default=20261126)
+    p.add_argument("--pausa", type=float, default=30.0, help="segundos entre vueltas")
     p.set_defaults(f=piloto)
     for nombre, rondas in (("experimento", 30), ("replica", 10)):
         e = sub.add_parser(nombre)
