@@ -39,6 +39,11 @@ CAMPOS = ["id", "ronda", "orden", "programa", "tamaño", "modo", "fecha_hora",
           "t_ejecucion_ms", "t_arranque_ms", "memoria_max_mb", "cpu_ms",
           "codigo_salida", "hash_salida", "nativo", "version_orion"]
 INDICADORES = ("t_ejecucion_ms", "t_arranque_ms", "memoria_max_mb", "cpu_ms")
+MINIMO = 30  # repetitions per configuration (plan 5.2.2)
+
+
+def clave(pid, tam, modo):
+    return f"{pid}|{tam}|{modo}"
 
 
 def programas(carpeta):
@@ -169,18 +174,25 @@ def piloto(a):
 
     print("\nprograma tamaño modo         indicador          media      CV%   n_requerido")
     maximo = 0
+    repeticiones = {}
     for pid in programas(PROGRAMAS):
         for tam in TAMANOS:
             for modo in MODOS:
                 grupo = [f for f in filas if (f["programa"], f["tamaño"], f["modo"]) == (pid, tam, modo)]
+                n_config = MINIMO
                 for k in INDICADORES:
                     xs = [f[k] for f in grupo if f[k] is not None]
                     media, s = statistics.mean(xs), statistics.stdev(xs)
                     n = math.ceil((100 * 1.96 * s / (2 * media)) ** 2) if media else 0
                     maximo = max(maximo, n)
+                    n_config = max(n_config, n)
                     marca = "  <- más de 30" if n > 30 else ""
                     print(f"{pid:8} {tam:6} {modo:12} {k:16} {media:9.1f} {100 * s / media:7.1f} {n:8}{marca}")
+                repeticiones[clave(pid, tam, modo)] = n_config
     print(f"\nn requerido máximo: {maximo} (el plan usa 30 o este valor si es mayor)")
+    (RESULTADOS / "repeticiones.json").write_text(json.dumps(repeticiones, indent=1), encoding="utf-8")
+    total = sum(repeticiones.values())
+    print(f"Repeticiones por configuración en resultados/repeticiones.json: {total} ejecuciones en total")
     print("Criterio de duración (mediana del interpretado): corta < 100 ms, larga > 1000 ms")
     for pid in programas(PROGRAMAS):
         for tam, limite, ok in (("corta", 100, lambda x: x < 100), ("larga", 1000, lambda x: x > 1000)):
@@ -233,12 +245,28 @@ def experimento(a):
                 r = ejecutar(rutas[pid], pid, tam, modo, builds)
                 referencia.setdefault((pid, tam), r["hash_salida"])
 
+    # Repetitions per config: the pilot's (plan 5.2.2: 30 or more) in the
+    # experiment; the same fixed number for all in the replica (phase 8).
+    if a.nombre == "experimento":
+        ruta_n = RESULTADOS / "repeticiones.json"
+        if not ruta_n.exists():
+            sys.exit("Falta resultados/repeticiones.json: corre primero `python arnes.py piloto`.")
+        reps = json.loads(ruta_n.read_text(encoding="utf-8"))
+        n_de = lambda c: max(a.rondas, reps[clave(*c)])
+    else:
+        n_de = lambda c: a.rondas
+    total_rondas = max(n_de(c) for c in base)
+    print(f"{total_rondas} rondas, {sum(n_de(c) for c in base)} ejecuciones; las rondas pasada la "
+          f"{a.rondas} solo llevan las configuraciones que necesitan más repeticiones.", flush=True)
+
     siguiente = len(hechas) + 1
+    desde_pausa = 0
     with open(salida, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CAMPOS)
-        for ronda in range(1, a.rondas + 1):
+        for ronda in range(1, total_rondas + 1):
             orden = base[:]
             random.Random(f"{a.semilla}-{ronda}").shuffle(orden)
+            orden = [c for c in orden if ronda <= n_de(c)]
             if all((ronda, i) in hechas for i in range(1, len(orden) + 1)):
                 continue
             t0 = time.perf_counter()
@@ -258,9 +286,14 @@ def experimento(a):
                             "nativo": r["nativo"], "version_orion": version})
                 f.flush()
                 siguiente += 1
-            print(f"ronda {ronda}/{a.rondas} en {time.perf_counter() - t0:5.0f} s", flush=True)
-            if a.pausa:
-                time.sleep(a.pausa)  # pauses between rounds (Tabla 6)
+                desde_pausa += 1
+            print(f"ronda {ronda}/{total_rondas} ({len(orden)} ejecuciones) en "
+                  f"{time.perf_counter() - t0:5.0f} s", flush=True)
+            # Pauses between rounds (Tabla 6); the short extra rounds share one
+            # pause every 48 runs, the size of a full round.
+            if a.pausa and desde_pausa >= len(base):
+                time.sleep(a.pausa)
+                desde_pausa = 0
     print(f"Listo: {salida}")
 
 

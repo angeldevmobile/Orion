@@ -136,10 +136,16 @@ def p8(r, n, d):
     escribir_csv(d / "creditos.csv", ["id", "monto", "tasa_anual", "plazo_meses"], filas)
 
 
-def generar(n, d, semilla):
+# Large load per program, set in the pilot so each takes over 1 s in the
+# interpreter (plan 5.2.2): with 100k, P1, P4 and P8 took 0.97, 0.68 and 0.60 s.
+LARGA = {"p1": 150_000, "p4": 200_000, "p8": 250_000}
+
+
+def generar(n, d, semilla, por_programa=None):
     d.mkdir(parents=True, exist_ok=True)
+    por_programa = por_programa or {}
     for i, g in enumerate([p1, p2, p3, p4, p5, p6, p7, p8]):
-        g(random.Random(semilla * 100 + i), n, d)
+        g(random.Random(semilla * 100 + i), por_programa.get(g.__name__, n), d)
 
 
 if __name__ == "__main__":
@@ -149,5 +155,5 @@ if __name__ == "__main__":
     ap.add_argument("--semilla", type=int, default=20261107)
     a = ap.parse_args()
     generar(a.corta, AQUI / "datos" / "corta", a.semilla)
-    generar(a.larga, AQUI / "datos" / "larga", a.semilla)
-    print(f"datos/corta ({a.corta}) y datos/larga ({a.larga}) listos, semilla {a.semilla}")
+    generar(a.larga, AQUI / "datos" / "larga", a.semilla, LARGA)
+    print(f"datos/corta ({a.corta}) y datos/larga ({a.larga}; {LARGA}) listos, semilla {a.semilla}")
