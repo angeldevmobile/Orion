@@ -3,7 +3,7 @@
 Los cambios notables del lenguaje, la stdlib y las herramientas. Fechas en
 formato AAAA-MM-DD.
 
-## Unreleased
+## v0.1.12 - 2026-12-02
 
 ### Performance
 - **`orion` starts and exits ~60 ms faster on Windows.** A one-line script
