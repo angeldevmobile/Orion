@@ -3,6 +3,7 @@
   python arnes.py construir                  AOT executables, build time and size (phase 5)
   python arnes.py calibrar [--veces 10]      programs of known behaviour (phase 5)
   python arnes.py piloto [--veces 10]        CV and required repetitions per config (phase 6)
+  python arnes.py repeticiones [--precision 5]  re-size the experiment from resultados/piloto.csv
   python arnes.py experimento [--rondas 30]  the experiment (phase 7)
   python arnes.py replica [--rondas 10]      stability replica on another day (phase 8)
 
@@ -40,6 +41,8 @@ CAMPOS = ["id", "ronda", "orden", "programa", "tamaño", "modo", "fecha_hora",
           "codigo_salida", "hash_salida", "nativo", "version_orion"]
 INDICADORES = ("t_ejecucion_ms", "t_arranque_ms", "memoria_max_mb", "cpu_ms")
 MINIMO = 30  # repetitions per configuration (plan 5.2.2)
+PRECISION = 5.0  # r, % of the mean; 2 % needed >30,000 runs on the test laptop (pilot 3)
+INDICADOR_N = "t_ejecucion_ms"  # sizes n; the other indicators ride on the same runs
 
 
 def clave(pid, tam, modo):
@@ -175,7 +178,23 @@ def piloto(a):
             time.sleep(a.pausa)
     deriva(filas)
     escribir(RESULTADOS / "piloto.csv", filas)
+    dimensionar(filas, a.precision)
 
+
+def repeticiones_desde_csv(a):
+    """Re-sizes the experiment from an existing piloto.csv without measuring again."""
+    with open(RESULTADOS / "piloto.csv", encoding="utf-8") as f:
+        filas = [{k: (float(v) if k in INDICADORES and v != "" else None if v == "" else v)
+                  for k, v in fila.items()} for fila in csv.DictReader(f)]
+    for fila in filas:
+        fila["vez"] = int(fila["vez"])
+    deriva(filas)
+    dimensionar(filas, a.precision)
+
+
+def dimensionar(filas, precision):
+    """n per config for a relative precision of `precision` % of the mean at 95 % (plan 5.2.2)."""
+    # n comes from t_ejecucion_ms only, the main variable; the rest are shown for reference.
     print("\nprograma tamaño modo         indicador          media      CV%   n_requerido")
     maximo = 0
     repeticiones = {}
@@ -187,16 +206,22 @@ def piloto(a):
                 for k in INDICADORES:
                     xs = [f[k] for f in grupo if f[k] is not None]
                     media, s = statistics.mean(xs), statistics.stdev(xs)
-                    n = math.ceil((100 * 1.96 * s / (2 * media)) ** 2) if media else 0
-                    maximo = max(maximo, n)
-                    n_config = max(n_config, n)
-                    marca = "  <- más de 30" if n > 30 else ""
-                    print(f"{pid:8} {tam:6} {modo:12} {k:16} {media:9.1f} {100 * s / media:7.1f} {n:8}{marca}")
+                    n = math.ceil((100 * 1.96 * s / (precision * media)) ** 2) if media else 0
+                    if k == INDICADOR_N:
+                        maximo = max(maximo, n)
+                        n_config = max(n_config, n)
+                        marca = "  <- más de 30" if n > 30 else ""
+                    else:
+                        n, marca = "-", ""
+                    print(f"{pid:8} {tam:6} {modo:12} {k:16} {media:9.1f} {100 * s / media:7.1f} {n:>8}{marca}")
                 repeticiones[clave(pid, tam, modo)] = n_config
-    print(f"\nn requerido máximo: {maximo} (el plan usa 30 o este valor si es mayor)")
+    print(f"\nn requerido máximo ({INDICADOR_N}): {maximo} con r = {precision:g} % (el plan usa 30 o este valor si es mayor)")
     (RESULTADOS / "repeticiones.json").write_text(json.dumps(repeticiones, indent=1), encoding="utf-8")
     total = sum(repeticiones.values())
     print(f"Repeticiones por configuración en resultados/repeticiones.json: {total} ejecuciones en total")
+    segundos = sum(n * statistics.median(f["t_ejecucion_ms"] for f in filas if clave(f["programa"], f["tamaño"], f["modo"]) == c)
+                   for c, n in repeticiones.items()) / 1000
+    print(f"Tiempo de ejecución estimado del experimento: {segundos / 3600:.1f} h (sin pausas ni lanzamiento)")
     print("Criterio de duración (mediana del interpretado): corta < 100 ms, larga > 1000 ms")
     for pid in programas(PROGRAMAS):
         for tam, limite, ok in (("corta", 100, lambda x: x < 100), ("larga", 1000, lambda x: x > 1000)):
@@ -264,7 +289,7 @@ def experimento(a):
           f"{a.rondas} solo llevan las configuraciones que necesitan más repeticiones.", flush=True)
 
     siguiente = len(hechas) + 1
-    desde_pausa = 0
+    desde_pausa = 0.0  # seconds of work since the last pause
     with open(salida, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=CAMPOS)
         for ronda in range(1, total_rondas + 1):
@@ -290,14 +315,14 @@ def experimento(a):
                             "nativo": r["nativo"], "version_orion": version})
                 f.flush()
                 siguiente += 1
-                desde_pausa += 1
+                desde_pausa += r["t_ejecucion_ms"] / 1000
             print(f"ronda {ronda}/{total_rondas} ({len(orden)} ejecuciones) en "
                   f"{time.perf_counter() - t0:5.0f} s", flush=True)
-            # Pauses between rounds (Tabla 6); the short extra rounds share one
-            # pause every 48 runs, the size of a full round.
-            if a.pausa and desde_pausa >= len(base):
+            # Pauses between rounds (Tabla 6), after each --trabajo seconds of runs
+            # (about one full round), so the short extra rounds share a pause.
+            if a.pausa and desde_pausa >= a.trabajo:
                 time.sleep(a.pausa)
-                desde_pausa = 0
+                desde_pausa = 0.0
     print(f"Listo: {salida}")
 
 
@@ -341,16 +366,25 @@ def main():
     p.add_argument("--veces", type=int, default=10)
     p.add_argument("--semilla", type=int, default=20261126)
     p.add_argument("--pausa", type=float, default=30.0, help="segundos entre vueltas")
+    p.add_argument("--precision", type=float, default=PRECISION, help="r en %% de la media")
     p.set_defaults(f=piloto)
+    q = sub.add_parser("repeticiones")
+    q.add_argument("--precision", type=float, default=PRECISION, help="r en %% de la media")
+    q.set_defaults(f=repeticiones_desde_csv)
     for nombre, rondas in (("experimento", 30), ("replica", 10)):
         e = sub.add_parser(nombre)
         e.add_argument("--rondas", type=int, default=rondas)
         e.add_argument("--semilla", type=int, default=20261126 if nombre == "experimento" else 20261127)
         e.add_argument("--pausa", type=float, default=30.0, help="segundos entre rondas")
+        e.add_argument("--trabajo", type=float, default=40.0, help="segundos de ejecución entre pausas")
         e.set_defaults(f=experimento, nombre=nombre)
     a = ap.parse_args()
     if not ORION.exists():
         sys.exit(f"No existe {ORION}: compila con cargo build --release.")
+    if sys.platform == "win32":
+        # Keeps Windows from sleeping while measuring; a sleep mid-run inflates its times.
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)  # CONTINUOUS | SYSTEM_REQUIRED
     a.f(a)
 
 

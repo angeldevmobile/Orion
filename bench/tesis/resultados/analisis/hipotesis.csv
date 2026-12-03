@@ -1,0 +1,14 @@
+hipotesis,indicador,bloques,friedman_p,kendall_w,comparacion,wilcoxon_p,wilcoxon_p_holm,respaldada
+HE1,t_ejecucion_ms,8,0.0015034391929775717,0.8125,interpretado > jit,0.00390625,0.0078125,True
+HE1,t_ejecucion_ms,8,0.0015034391929775717,0.8125,interpretado > aot,0.00390625,0.0078125,True
+HE2,t_arranque_ms,16,1.1253517471925916e-07,1.0,interpretado > aot,1.52587890625e-05,4.57763671875e-05,True
+HE2,t_arranque_ms,16,1.1253517471925916e-07,1.0,jit > aot,1.52587890625e-05,4.57763671875e-05,True
+HE2,t_arranque_ms,16,1.1253517471925916e-07,1.0,jit > interpretado,1.52587890625e-05,4.57763671875e-05,True
+HE3,memoria_max_mb,16,3.763786373644495e-05,0.63671875,jit > interpretado,0.02215576171875,0.02215576171875,True
+HE3,memoria_max_mb,16,3.763786373644495e-05,0.63671875,jit > aot,1.52587890625e-05,3.0517578125e-05,True
+HE4,cpu_ms,8,0.0014541505935435817,0.8166666666666667,interpretado > jit,0.00390625,0.0078125,True
+HE4,cpu_ms,8,0.0014541505935435817,0.8166666666666667,interpretado > aot,0.00390625,0.0078125,True
+HE1 (corta),t_ejecucion_ms,8,0.0003354626279025119,1.0,interpretado > jit,1.0,1.0,False
+HE1 (corta),t_ejecucion_ms,8,0.0003354626279025119,1.0,interpretado > aot,0.00390625,0.0078125,False
+HE4 (corta),cpu_ms,8,0.005063414171757494,0.6607142857142857,interpretado > jit,1.0,1.0,False
+HE4 (corta),cpu_ms,8,0.005063414171757494,0.6607142857142857,interpretado > aot,0.125,0.25,False
