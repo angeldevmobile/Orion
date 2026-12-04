@@ -50,11 +50,16 @@ unsafe fn get_inst_mut(val_ptr: i64) -> &'static mut OrionInstance {
 
 fn alloc_instance(inst: OrionInstance) -> i64 {
     let raw = Box::into_raw(Box::new(inst)) as i64;
+    super::heap::record(raw, super::heap::Kind::Instance, std::mem::size_of::<OrionInstance>());
     alloc_val(TAG_INSTANCE, raw, 0.0)
 }
 
 /// Llama un act compilado (fn ptr) con 0-8 argumentos desde un slice.
 unsafe fn call_act_ptr(fn_ptr: i64, args: &[i64]) -> i64 {
+    super::heap::with_callback(|| call_act_ptr_raw(fn_ptr, args))
+}
+
+unsafe fn call_act_ptr_raw(fn_ptr: i64, args: &[i64]) -> i64 {
     type F0 = extern "C" fn() -> i64;
     type F1 = extern "C" fn(i64) -> i64;
     type F2 = extern "C" fn(i64, i64) -> i64;
@@ -364,14 +369,14 @@ unsafe fn call_method_str(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
             let parts: Vec<i64> = s.split(&sep as &str)
                 .map(|p| alloc_val(TAG_STR, string_to_cptr(p.to_string()), 0.0))
                 .collect();
-            let raw = Box::into_raw(Box::new(parts)) as i64;
+            let raw = super::heap::box_list(parts);
             alloc_val(TAG_LIST, raw, 0.0)
         }
         "lines" => {
             let parts: Vec<i64> = s.lines()
                 .map(|p| alloc_val(TAG_STR, string_to_cptr(p.to_string()), 0.0))
                 .collect();
-            alloc_val(TAG_LIST, Box::into_raw(Box::new(parts)) as i64, 0.0)
+            alloc_val(TAG_LIST, super::heap::box_list(parts), 0.0)
         }
         "replace" => {
             let from = args.first().map(|&p| val_to_display(&decode_val(p))).unwrap_or_default();
@@ -551,12 +556,12 @@ unsafe fn call_method_dict(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
             let keys: Vec<i64> = entries.iter()
                 .map(|(k, _)| alloc_val(TAG_STR, string_to_cptr(k.clone()), 0.0))
                 .collect();
-            let raw = Box::into_raw(Box::new(keys)) as i64;
+            let raw = super::heap::box_list(keys);
             alloc_val(TAG_LIST, raw, 0.0)
         }
         "values"   => {
             let vals: Vec<i64> = entries.iter().map(|(_, v)| *v).collect();
-            let raw = Box::into_raw(Box::new(vals)) as i64;
+            let raw = super::heap::box_list(vals);
             alloc_val(TAG_LIST, raw, 0.0)
         }
         "contains" | "has_key" => {

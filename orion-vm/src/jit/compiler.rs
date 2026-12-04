@@ -44,6 +44,8 @@ struct RuntimeIds {
     // no es suyo. Sin esto una función no ve nada definido fuera de ella.
     store_global:       FuncId,
     load_global:        FuncId,
+    // Safepoint of the collector, on every loop back edge (see heap.rs).
+    gc_poll:            FuncId,
     write_file:         FuncId,
     read_env:           FuncId,
     use_module:         FuncId,
@@ -343,6 +345,7 @@ impl CodeGen<JITModule> {
         sym!("rt_read_env",                super::runtime::rt_read_env);
         sym!("rt_use_module",              super::runtime::rt_use_module);
         sym!("rt_store_global",            super::runtime::rt_store_global);
+        sym!("rt_gc_poll",                 super::heap::rt_gc_poll);
         sym!("rt_load_global",             super::runtime::rt_load_global);
         sym!("rt_create_instance_and_init",super::runtime_oop::rt_create_instance_and_init);
         sym!("rt_get_attr",                super::runtime_oop::rt_get_attr);
@@ -419,7 +422,7 @@ impl CodeGen<JITModule> {
         let code_ptr = self.module.get_finalized_function(main_id);
         unsafe {
             let f: extern "C" fn() = std::mem::transmute(code_ptr);
-            f();
+            super::heap::run_main(f);
         }
         Ok(true)
     }
@@ -533,6 +536,7 @@ impl<M: Module> CodeGen<M> {
         // comentario de `rt_store_global` en runtime.rs.
         let store_global       = decl!("rt_store_global",            [i, i],    []);
         let load_global        = decl!("rt_load_global",             [i],       [i]);
+        let gc_poll            = decl!("rt_gc_poll",                 [],        []);
         let create_instance    = decl!("rt_create_instance_and_init",[i, i],    [i]);
         let get_attr           = decl!("rt_get_attr",                [i, i],    [i]);
         let set_attr           = decl!("rt_set_attr",                [i, i, i], [i]);
@@ -578,7 +582,7 @@ impl<M: Module> CodeGen<M> {
             push_arg, make_list_n, make_dict_n, get_index, set_index, set_index_var,
             set_error, take_error, raise_exit, error_pending,
             read_input, read_input_choices, read_file, write_file, read_env, use_module,
-            store_global, load_global,
+            store_global, load_global, gc_poll,
             create_instance, get_attr, set_attr, set_attr_var, is_instance,
             get_self, push_self, pop_self, get_self_field, set_self_field, call_method,
             call_builtin,
@@ -780,6 +784,7 @@ impl<M: Module> CodeGen<M> {
         let use_module_ref         = self.module.declare_func_in_func(rt.use_module,         &mut ctx.func);
         let store_global_ref       = self.module.declare_func_in_func(rt.store_global,       &mut ctx.func);
         let load_global_ref        = self.module.declare_func_in_func(rt.load_global,        &mut ctx.func);
+        let gc_poll_ref            = self.module.declare_func_in_func(rt.gc_poll,            &mut ctx.func);
         let create_instance_ref    = self.module.declare_func_in_func(rt.create_instance,    &mut ctx.func);
         let get_attr_ref           = self.module.declare_func_in_func(rt.get_attr,           &mut ctx.func);
         let set_attr_ref           = self.module.declare_func_in_func(rt.set_attr,           &mut ctx.func);
@@ -1218,6 +1223,9 @@ impl<M: Module> CodeGen<M> {
                 Instruction::Jump(target) => {
                     let tb = *block_map.get(target)
                         .ok_or_else(|| format!("Jump: bloque {target} no encontrado"))?;
+                    if *target <= i {
+                        builder.ins().call(gc_poll_ref, &[]);
+                    }
                     salir!(*target);
                     builder.ins().jump(tb, &[]);
                     terminated = true;

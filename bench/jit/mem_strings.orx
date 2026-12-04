@@ -1,0 +1,9 @@
+-- Temporary strings in a top-level loop: each one is garbage on the next pass.
+total = 0
+i = 0
+while i < 1000000 {
+    s = "fila " + str(i) + " de la carga"
+    total = total + len(s)
+    i = i + 1
+}
+show total

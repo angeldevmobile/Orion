@@ -58,7 +58,10 @@ pub(crate) type JitDict = HashMap<String, i64>;
 pub const SHARED_OFFSET: i32 = 1;
 
 pub(crate) fn alloc_dict(map: JitDict) -> i64 {
-    alloc_val(TAG_DICT, Box::into_raw(Box::new(map)) as i64, 0.0)
+    let size = map.capacity() * 48 + 64;
+    let raw = Box::into_raw(Box::new(map)) as i64;
+    super::heap::record(raw, super::heap::Kind::Dict, size);
+    alloc_val(TAG_DICT, raw, 0.0)
 }
 
 pub(crate) unsafe fn dict_ref<'a>(data_i: i64) -> &'a JitDict {
@@ -99,7 +102,11 @@ pub(crate) fn alloc_val(tag: u8, data_i: i64, data_f: f64) -> i64 {
         TAG_FLOAT => encode_f64(data_f),
         TAG_NULL  => VAL_NULL,
         TAG_BOOL  => if data_i != 0 { VAL_TRUE } else { VAL_FALSE },
-        _ => Box::into_raw(Box::new(OrionVal { tag, _pad: [0; 7], data_i, data_f })) as i64,
+        _ => {
+            let raw = Box::into_raw(Box::new(OrionVal { tag, _pad: [0; 7], data_i, data_f })) as i64;
+            super::heap::record(raw, super::heap::Kind::Val, std::mem::size_of::<OrionVal>());
+            raw
+        }
     }
 }
 
@@ -143,7 +150,10 @@ pub(crate) fn string_to_cptr(s: String) -> i64 {
     bytes.reserve_exact(1);
     bytes.push(0);
     let boxed = bytes.into_boxed_slice();
-    Box::into_raw(boxed) as *mut u8 as i64
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8 as i64;
+    super::heap::record(raw, super::heap::Kind::Bytes(len), len);
+    raw
 }
 
 pub(crate) fn alloc_decimal(d: rust_decimal::Decimal) -> i64 {
@@ -283,7 +293,7 @@ pub extern "C" fn rt_add(a: i64, b: i64) -> i64 {
                 let mut items = Vec::with_capacity(xs.len() + ys.len());
                 items.extend_from_slice(xs);
                 items.extend_from_slice(ys);
-                alloc_val(TAG_LIST, Box::into_raw(Box::new(items)) as i64, 0.0)
+                alloc_val(TAG_LIST, super::heap::box_list(items), 0.0)
             }
             _ => fallar(format!("Cannot add {} + {}", nombre_tipo(&av), nombre_tipo(&bv))),
         }
@@ -591,7 +601,7 @@ pub extern "C" fn rt_make_list_n(n: i64) -> i64 {
         let mut buf = b.borrow_mut();
         let n = n as usize;
         let items: Vec<i64> = buf.drain(..n).collect();
-        let raw = Box::into_raw(Box::new(items)) as i64;
+        let raw = super::heap::box_list(items);
         alloc_val(TAG_LIST, raw, 0.0)
     })
 }
@@ -783,7 +793,7 @@ pub extern "C" fn rt_read_file(path: i64, fmt_ptr: i64) -> i64 {
                     .lines()
                     .map(|l| alloc_val(TAG_STR, string_to_cptr(l.to_string()), 0.0))
                     .collect();
-                let raw = Box::into_raw(Box::new(items)) as i64;
+                let raw = super::heap::box_list(items);
                 alloc_val(TAG_LIST, raw, 0.0)
             }
             _ => alloc_val(TAG_STR, string_to_cptr(content), 0.0),
@@ -884,6 +894,14 @@ fn globals() -> &'static Mutex<HashMap<String, i64>> {
     GLOBALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Values the runtime keeps outside the stack: the collector's other roots.
+pub(crate) fn for_each_root(mut f: impl FnMut(i64)) {
+    ARG_BUF.with(|b| b.borrow().iter().for_each(|&v| f(v)));
+    ORION_ERROR.with(|e| if let Some(v) = *e.borrow() { f(v) });
+    if let Ok(g) = globals().lock() { g.values().for_each(|&v| f(v)); }
+    super::runtime_oop::SELF_STACK.with(|s| s.borrow().iter().for_each(|&v| f(v)));
+}
+
 /// Publica un global. Lo emite el nivel superior del programa al asignar.
 #[no_mangle]
 pub extern "C" fn rt_store_global(name_ptr: i64, val: i64) {
@@ -927,6 +945,11 @@ pub struct JitTask {
 }
 
 impl JitTask {
+    /// The task's result, once it finished without error.
+    pub(crate) fn value(&self) -> Option<i64> {
+        match &*self.result.lock().ok()? { Some(Ok(v)) => Some(*v), _ => None }
+    }
+
     fn complete(&self, r: Result<i64, String>) {
         let mut g = self.result.lock().unwrap();
         *g = Some(r);
@@ -944,11 +967,16 @@ impl JitTask {
 /// Boxea un Arc de tarea en un OrionVal TAG_TASK.
 fn alloc_task(task: Arc<JitTask>) -> i64 {
     let raw = Box::into_raw(Box::new(task)) as i64;
+    super::heap::record(raw, super::heap::Kind::Task, 8);
     alloc_val(TAG_TASK, raw, 0.0)
 }
 
 /// Invoca una función JIT con arity 0-8 de forma dinámica.
 unsafe fn call_fn_n(fn_ptr: i64, args: &[i64]) -> i64 {
+    super::heap::with_callback(|| call_fn_n_raw(fn_ptr, args))
+}
+
+unsafe fn call_fn_n_raw(fn_ptr: i64, args: &[i64]) -> i64 {
     let p = fn_ptr as usize;
     match args.len() {
         0 => std::mem::transmute::<usize, extern "C" fn() -> i64>(p)(),
@@ -1013,6 +1041,7 @@ fn lanzar(fn_name_ptr: i64, n_args: i64, suelta: bool) -> i64 {
         buf.drain(..n).collect()
     });
 
+    super::heap::TASKS_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let task = Arc::new(JitTask { result: Mutex::new(None), done: Condvar::new() });
     let task_worker = Arc::clone(&task);
 

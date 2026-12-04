@@ -170,6 +170,27 @@ anterior en `orion-vm/target/base/`):
 4. **Liberar objetos del heap** (strings, listas): conteo de referencias o un
    arena por llamada.
 
+   **Decided (2026-12-03): a mark-and-sweep collector for the JIT/AOT heap,
+   precise on the heap and conservative on the stack.** Refcounting would
+   touch most of `compiler.rs` and slow the loops; an arena per call frees
+   nothing in a script's top-level loop, the common case.
+   - Baseline (v0.1.12, `bench/jit/mem_*.orx`, 1M temporaries): the
+     interpreter stays at ~9 MB; the JIT grows to 103-242 MB (strings
+     241.6 MB, lists 103.1, dicts 202.8, instances 241.4).
+   - Objects and payloads are separate entries in the registry, each with its
+     own mark: list `push`/`reverse`/`sort` return a new `OrionVal` sharing
+     the same `Vec` (`runtime_oop.rs` `call_method_list`), and `rt_make_str`
+     points at literal bytes that are not on the heap. A payload is freed only
+     when no live object reaches it; anything unregistered is never freed.
+   - Roots: the native stack from the JIT/AOT entry to the current frame and
+     the callee-saved registers (scanned conservatively), the globals table
+     (`rt_store_global`), `ARG_BUF`, the pending error and values held by
+     the bridge. Collection pauses while task threads are alive.
+   - Phases, each measured against `target/base/orion.exe`: (a) one
+     registering allocator for the ~50 `Box::into_raw` sites, no freeing;
+     (b) mark and sweep; (c) a stress mode that collects on every
+     allocation, the differential tests and ASan; (d) measure.
+
 Afecta a `jit/compiler.rs`, `jit/runtime.rs`, `jit/runtime_oop.rs`,
 `jit/bridge.rs` y al backend AOT (`--build`), que comparte el generador.
 

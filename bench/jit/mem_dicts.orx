@@ -1,0 +1,9 @@
+-- A small temporary dict per pass, like a row read from a file.
+total = 0
+i = 0
+while i < 500000 {
+    fila = {"id": i, "monto": i * 2}
+    total = total + fila["monto"]
+    i = i + 1
+}
+show total

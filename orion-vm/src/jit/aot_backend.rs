@@ -43,6 +43,14 @@ pub fn compile_to_native_object(bc: &OrionBytecode) -> Result<Option<Vec<u8>>, S
         .declare_function("main", Linkage::Export, &main_sig)
         .map_err(|e| format!("Error declaring main: {e}"))?;
 
+    // The program's main runs through rt_run_main, which marks where its
+    // stack begins for the collector (heap.rs).
+    let mut run_main_sig = module.make_signature();
+    run_main_sig.params.push(AbiParam::new(types::I64));
+    let run_main_id = module
+        .declare_function("rt_run_main", Linkage::Import, &run_main_sig)
+        .map_err(|e| format!("Error declaring rt_run_main: {e}"))?;
+
     let mut reg_shape_sig = module.make_signature();
     for _ in 0..3 { reg_shape_sig.params.push(AbiParam::new(types::I64)); }
     let reg_shape_id = module
@@ -124,7 +132,9 @@ pub fn compile_to_native_object(bc: &OrionBytecode) -> Result<Option<Vec<u8>>, S
         // Cuerpo del programa. Un programa vacío no tiene main que llamar.
         if let Some(orion_main) = prog.main {
             let mref = cg.module_mut().declare_func_in_func(orion_main, builder.func);
-            builder.ins().call(mref, &[]);
+            let addr = builder.ins().func_addr(types::I64, mref);
+            let run_ref = cg.module_mut().declare_func_in_func(run_main_id, builder.func);
+            builder.ins().call(run_ref, &[addr]);
         }
 
         let zero = builder.ins().iconst(types::I32, 0);
