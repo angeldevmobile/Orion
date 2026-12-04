@@ -1327,3 +1327,209 @@ show c.x"#;
     assert_jit_nativo(src);
     assert_output(src, "5\n5\n");
 }
+
+// Dicts in the JIT: written in place when unshared, still values.
+
+const DICT_ALIAS: &str = r#"fn tocar(d) {
+    d["x"] = 99
+    return d
+}
+fn devolver(d) { return d }
+a = {"x": 1}
+b = a
+b["x"] = 2
+b.y = 3
+show a
+show b
+c = tocar(a)
+show a
+show c
+lst = [a]
+a["x"] = 5
+show lst
+e = lst[0]
+e["x"] = 7
+show lst
+f = {"k": 0}
+g = {"inner": f}
+f["k"] = 1
+show g
+h = {}
+lst2 = []
+lst2.push(h)
+h["z"] = 1
+show lst2
+r = devolver(a)
+r["x"] = 100
+show a
+show r
+"#;
+
+#[test]
+fn diff_dict_escritura_no_se_ve_por_alias() {
+    assert_vm_jit_match(DICT_ALIAS);
+    assert_jit_nativo(DICT_ALIAS);
+}
+
+const DICT_CONTEO: &str = r#"cnt = {}
+i = 0
+while i < 50000 {
+    k = "k${i % 100}"
+    if cnt.has_key(k) {
+        cnt[k] = cnt[k] + 1
+    } else {
+        cnt[k] = 1
+    }
+    i = i + 1
+}
+show len(cnt)
+show cnt["k7"]
+show has_key(cnt, "k99")
+show len(keys(cnt))
+"#;
+
+#[test]
+fn diff_dict_conteo_grande() {
+    // Each write used to copy the whole dict in the JIT, never freed.
+    assert_vm_jit_match(DICT_CONTEO);
+    assert_jit_nativo(DICT_CONTEO);
+}
+#[test]
+fn diff_list_contains_compara_tipo_y_valor() {
+    // The JIT compared printed text: `["18"].contains(18)` gave yes.
+    let src = "p = [\"6\", \"18\"]\nshow p.contains(18)\nshow p.contains(\"18\")\nq = [6, 18]\nshow q.contains(18)\nshow q.contains(18.0)\n";
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
+#[test]
+fn diff_string_lines() {
+    // The type checker accepted `.lines()`, the interpreter had no such method.
+    let src = "t = \"a\\nb\\r\\nc\\n\"\nshow t.lines()\nshow len(lines(t))\n";
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
+#[test]
+fn diff_conversiones_directas_del_jit() {
+    // str/int/float/round have their own path in the JIT: same results and errors.
+    let src = r#"show str(42)
+show str(-3.5)
+show str(1.0)
+show str(yes)
+show str(null)
+show str("hola")
+show str(140737488355328)
+show int(7)
+show int(-7.9)
+show int(7.9)
+show int("123")
+show int("-5")
+show int(140737488355328)
+show float(3)
+show float(2.5)
+show float("1e3")
+show float("-0.25")
+show round(2.5)
+show round(-2.5)
+show round(3.14159, 2)
+show round(7, 1)
+show round(1234.5678, -2)
+show round(2.675, 2.0)
+show round(1.5, "x")
+show float("nan") > 1.0
+attempt {
+    show int("12a")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show float("abc")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show round("x")
+} handle e {
+    show "error: ${e}"
+}
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
+
+#[test]
+fn diff_valores_hacia_y_desde_modulos() {
+    // The JIT converts straight to the modules' values: same results as the VM.
+    let src = r#"use "json"
+use "excel"
+d = json.parse("{\"a\": 1, \"b\": [1.5, true, null, \"x\"], \"c\": {\"d\": -7}}")
+show d
+show d["b"][1]
+show json.forge(d)
+show json.forge({n: 19.99d, lista: [1, [2, 3]], vacio: {}, nada: null, si: yes})
+show type(excel.f)
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}
+#[test]
+fn diff_builtins_anunciados_y_math_en_el_jit() {
+    // factorial/is_empty/get/repeat were announced but missing; math had no functions in the JIT.
+    let src = r#"use "math"
+show factorial(0)
+show factorial(5)
+show factorial(20)
+show math.factorial(20)
+show is_empty([])
+show is_empty("  ")
+show is_empty({a: 1})
+show get({a: 1}, "a")
+show get({a: 1}, "b")
+show get({a: 1}, "b", 7)
+show get([10, 20], 1)
+show get([10, 20], -1)
+show get([10, 20], 5, "no")
+show repeat("ab", 3)
+show "ab".repeat(2)
+show len(repeat("x", 0))
+attempt {
+    show factorial(21)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show math.factorial(25)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show "x".repeat(-1)
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show "x".repeat("3")
+} handle e {
+    show "error: ${e}"
+}
+attempt {
+    show repeat("x", -2)
+} handle e {
+    show "error: ${e}"
+}
+show math.sqrt(16)
+show math.pow(2, 10)
+show math.clamp(15, 0, 10)
+show math.hypot(3, 4)
+show math.sign(-3)
+show round(math.sin(1), 6)
+show math.PI
+show math.max(3, 9)
+attempt {
+    show math.sqrt("x")
+} handle e {
+    show "error: ${e}"
+}
+"#;
+    assert_vm_jit_match(src);
+    assert_jit_nativo(src);
+}

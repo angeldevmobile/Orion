@@ -1,0 +1,44 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "csv"
+use "fs"
+
+-- P1: matches bank statement lines against the ledger by reference.
+extracto = csv.read("extracto.csv")
+libro = csv.read("contabilidad.csv")
+
+por_ref = {}
+for m in libro {
+    por_ref[m["referencia"]] = m
+}
+
+diferencias = []
+vistos = {}
+solo_banco = 0
+distinto = 0
+for m in extracto {
+    ref = m["referencia"]
+    vistos[ref] = yes
+    if por_ref.has_key(ref) {
+        a = float(m["monto"])
+        b = float(por_ref[ref]["monto"])
+        if a != b {
+            distinto += 1
+            diferencias.push({referencia: ref, tipo: "monto", banco: m["monto"], libro: por_ref[ref]["monto"]})
+        }
+    } else {
+        solo_banco += 1
+        diferencias.push({referencia: ref, tipo: "solo_banco", banco: m["monto"], libro: ""})
+    }
+}
+
+solo_libro = 0
+for m in libro {
+    if not vistos.has_key(m["referencia"]) {
+        solo_libro += 1
+        diferencias.push({referencia: m["referencia"], tipo: "solo_libro", banco: "", libro: m["monto"]})
+    }
+}
+
+csv.write("out_p1_diferencias.csv", diferencias)
+show "solo_banco=${solo_banco} solo_libro=${solo_libro} monto=${distinto} total=${len(diferencias)}"

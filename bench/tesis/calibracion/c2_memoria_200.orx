@@ -1,0 +1,6 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+
+-- C2: holds one 200 MB string; the rise over C0 should double C1's.
+s = "x".repeat(200000000)
+show "ok"

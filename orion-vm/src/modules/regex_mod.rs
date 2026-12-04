@@ -150,9 +150,27 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
 
 //    Helpers                                                                   
 
+thread_local! {
+    /// Compiled patterns: a script calls with the same pattern line after line,
+    /// and compiling one with `\d`/`\w` takes ~2 ms.
+    static CACHE: std::cell::RefCell<std::collections::HashMap<String, Regex>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+const CACHE_MAX: usize = 256;
+
 fn compile(pattern: &str, fn_name: &str) -> Result<Regex, String> {
-    Regex::new(pattern)
-        .map_err(|e| format!("regex.{}: invalid pattern '{}': {}", fn_name, pattern, e))
+    if let Some(re) = CACHE.with(|c| c.borrow().get(pattern).cloned()) {
+        return Ok(re);
+    }
+    let re = Regex::new(pattern)
+        .map_err(|e| format!("regex.{}: invalid pattern '{}': {}", fn_name, pattern, e))?;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        // Patterns built from data would grow it without end: start over.
+        if c.len() >= CACHE_MAX { c.clear(); }
+        c.insert(pattern.to_string(), re.clone());
+    });
+    Ok(re)
 }
 
 fn str_arg(fn_name: &str, args: &[EvalValue], idx: usize) -> Result<String, String> {

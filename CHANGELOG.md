@@ -3,9 +3,83 @@
 Los cambios notables del lenguaje, la stdlib y las herramientas. Fechas en
 formato AAAA-MM-DD.
 
-## Unreleased
+## v0.1.12 - 2026-12-02
+
+### Performance
+- **`orion` starts and exits ~60 ms faster on Windows.** A one-line script
+  took 83 ms and now takes 22 ms (`--jit`: 25 ms). The GUI's `opengl32.dll`
+  was loaded at every start and its unload alone cost ~70 ms at exit, GUI or
+  not. It is now delay-loaded (with `uiautomationcore.dll`): only scripts
+  that use `gui` load it.
+- **`d[k] = v` no longer copies the whole dict** in the interpreter. Each
+  write copied it, so filling a dict was quadratic: 20,000 inserts took
+  34.9 s and now take 21.7 ms. Dicts are still values (`b = a` then
+  `b["x"] = 2` leaves `a` as it was): they are shared until written, and a
+  write copies only when another name still holds the dict.
+- **Dicts in the JIT (`--jit`, `--build`) no longer copy on each write, and
+  look keys up by hash.** Each `d[k] = v` copied the whole dict and the JIT
+  never frees, so filling one ran out of memory: a 20,000-row reconciliation
+  took 86 s and 11 GB, and 40,000 rows crashed. It now takes 0.22 s and
+  45 MB, the same as the interpreter. The compiler marks a dict as shared
+  when a second place keeps it (another variable, a list, an argument, a
+  `return`), and only then does a write copy it. `has_key`, `contains`,
+  `keys` and `values` on a dict no longer go through the interpreter.
+- **Builtins in the JIT no longer build an interpreter per call.** Every
+  `round`, `int`, `float`, `str`, ... in `--jit`/`--build` created a whole VM
+  to run it, so a loop with 600,000 of them took 916 ms in the JIT against
+  410 ms in the interpreter. `str`, `int`, `float` and `round` on numbers and
+  strings now run directly, and the other builtins reuse one VM per thread:
+  the same loop takes ~210 ms.
+- **Native executables (`--build`) exit ~60 ms sooner on Windows.** The
+  link of `orion --build` lacked the `/DELAYLOAD` of `opengl32.dll` that
+  `orion` itself has, so every executable loaded it and paid its unload at
+  exit: an empty program took 81 ms and now takes 20 ms.
+- **A string in the JIT took twice its size.** Adding the closing `\0`
+  doubled a full buffer, and JIT strings are never freed: a 100 MB string
+  held 200 MB. It now holds 105 MB, like the interpreter.
+- **Module calls from the JIT convert values once.** Arguments and results
+  went from the JIT's values to the interpreter's and then to the modules',
+  and back the same way. With 100,000 rows `csv.write` goes from 0.98 s to
+  0.52 s (as in the interpreter) and `json.parse` from 0.65 s to 0.37 s
+  (the interpreter: 0.29 s; each JIT value is a heap allocation).
+- **`regex` compiles each pattern once.** Every call compiled it again, and a
+  pattern with `\d` or `\w` takes ~2 ms to compile: reading a 1,000-line log
+  with `regex.groups` took 2.0 s and now takes 0.11 s (100,000 lines: ~200 s
+  to 5.3 s). The last 256 patterns stay compiled.
+
+### Added
+- **`text.lines()` and `lines(text)`** split on `\n` or `\r\n`, with no empty
+  item after a final newline. The type checker and the JIT already accepted
+  them, but the interpreter said "has no method 'lines'".
 
 ### Fixed
+- **`math` had no functions in the JIT.** `math.sqrt(x)`, `math.pow`,
+  `math.factorial`... failed with "Dict has no method" under `--jit` and
+  `--build`; only the constants were there. The JIT now uses the
+  interpreter's math functions.
+- **`factorial(21)` and up gave a wrong number** (the multiplication
+  wrapped). It is now an error: "factorial(21) does not fit in an int".
+- **`"x".repeat(-1)` aborted the process** (the count became a huge number),
+  and in the JIT a non-int count was taken as 1. Both engines now raise
+  "string.repeat() expects a non-negative int".
+- **`factorial`, `is_empty`, `get` and `repeat` as functions** were accepted
+  by the type checker and the JIT but missing in the interpreter ("Function
+  'get' is not defined"). They now exist: `get(dict, key, default?)`,
+  `get(list, index, default?)`, `repeat(text, n)`.
+- **Every PDF had an invalid date.** `printpdf` 0.6 wrote the month by
+  name (`/CreationDate(D:2026November25...)`) where PDF wants
+  `D:20261125...`. Orion now writes it right, and with `SOURCE_DATE_EPOCH`
+  set the date and the document ID are fixed, so the same input gives the
+  same file (reproducible reports).
+- **`excel.write` and `excel.write_multi` imposed a look**: a bold, white on
+  blue header and every column 18 wide, with no way to change it. They now
+  write plain cells; `excel.write_styled` is there for formats.
+- **`list.contains(x)` in the JIT compared printed text**, so
+  `["18"].contains(18)` and `[18].contains(18.0)` gave `yes` where the
+  interpreter says `no`. It now uses the interpreter's equality.
+- **`csv.write(path, [])` was an error** ("the data must be a list of dicts
+  or lists"). It now writes an empty file, so a batch with no rows to export
+  does not stop the script.
 - **`x.field = v` broke the JIT.** Any attribute assignment on a variable
   (`d.total = 0`, `p.x = 5`, or `v.state = ...` inside a `for`) made the
   whole program fail to compile ("StoreVar: pila vacía") and fall back to the

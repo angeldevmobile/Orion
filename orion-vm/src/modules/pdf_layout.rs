@@ -391,9 +391,48 @@ impl Hojas {
                 capa.use_text(pie, 7.5, Mm(self.margen), Mm(pie_y), &self.normal);
             }
         }
-        let f = File::create(ruta).map_err(|e| format!("'{ruta}': {e}"))?;
-        self.doc.save(&mut BufWriter::new(f)).map_err(|e| e.to_string())
+        let mut bytes = Vec::new();
+        {
+            let mut w = BufWriter::new(&mut bytes);
+            self.doc.save(&mut w).map_err(|e| e.to_string())?;
+        }
+        let bytes = fechas_validas(&bytes)?;
+        File::create(ruta).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+            .map_err(|e| format!("'{ruta}': {e}"))
     }
+}
+
+/// printpdf 0.6 writes the month by name (`D:2026November25...`); PDF wants
+/// `D:20261125...`. With SOURCE_DATE_EPOCH the date and the ID are fixed, so
+/// the same input gives the same bytes.
+fn fechas_validas(pdf: &[u8]) -> Result<Vec<u8>, String> {
+    use lopdf::{Object, StringFormat};
+    use sha2::Digest;
+    let fija = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|s| s.trim().parse::<i64>().ok());
+    let cuando = fija.and_then(|s| chrono::DateTime::from_timestamp(s, 0)).unwrap_or_else(chrono::Utc::now);
+    let fecha = cuando.format("D:%Y%m%d%H%M%S+00'00'").to_string();
+
+    let mut doc = lopdf::Document::load_mem(pdf).map_err(|e| format!("pdf: {e}"))?;
+    if let Ok(info) = doc.trailer.get(b"Info").and_then(Object::as_reference) {
+        if let Ok(Object::Dictionary(d)) = doc.get_object_mut(info) {
+            for k in ["CreationDate", "ModDate"] {
+                d.set(k, Object::String(fecha.clone().into_bytes(), StringFormat::Literal));
+            }
+        }
+    }
+    let guardar = |doc: &mut lopdf::Document| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        doc.save_to(&mut out).map_err(|e| format!("pdf: {e}"))?;
+        Ok(out)
+    };
+    if fija.is_some() {
+        // The ID from the content instead of random.
+        doc.trailer.remove(b"ID");
+        let h = sha2::Sha256::digest(guardar(&mut doc)?);
+        let id = Object::String(h[..16].to_vec(), StringFormat::Hexadecimal);
+        doc.trailer.set("ID", Object::Array(vec![id.clone(), id]));
+    }
+    guardar(&mut doc)
 }
 
 //     Celdas y formatos

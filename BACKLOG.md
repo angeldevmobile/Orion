@@ -62,6 +62,29 @@ Path: an error value with fields (`err.message`, `err.kind`, `err.code`,
 SQLSTATE, `net` with the status, and Orion code raises with `error("...")`
 or `error({ ... })`.
 
+## The type checker knows builtins that don't exist
+
+`typechecker::is_builtin` lists 35 global functions the runtime doesn't
+have: `print`, `list`, `dict`, `items`, `remove`, `map`, `filter`,
+`reduce`, `zip`, `enumerate`, `find`, `format`, `parse`, `sleep`,
+`parse_int`, `parse_float`, `to_int`, `to_float`, `sign`, `clamp`, `hypot`,
+`sin`, `cos`, `tan`, `exp`, `log`, `log2`, `log10`, `degrees`, `radians`,
+`rand`, `randint`, `index_of`, `trim_start`, `trim_end`. Many exist as a
+method (`s.index_of(x)`) or in `math`. `orion check` gives no warning and
+the program fails when it runs ("Function 'zip' is not defined"). Path:
+keep only real builtins in the list (a test that calls each one, like
+`builtins_registry_sync` does for modules), or add the useful ones.
+
+Also: `math.sqrt("x")` says `Expected a number, found Str("x")`, Rust's
+debug text; it should say `math.sqrt(): expects a number, got str`.
+
+## Nested dict assignment is silently lost
+
+`s["k"]["n"] = 9` changes a copy of the inner dict and
+throws it away: `s` keeps the old value, with no error, in the interpreter
+and in the JIT. Since dicts are values, the write has to go back up the
+chain: write the inner dict, then store it into `s["k"]`, then into `s`.
+
 ## What every web app rewrites on top of `router`
 
 All of `comercio/backend/base/http.orx` is code any API repeats: reading the
@@ -133,7 +156,9 @@ Los números ya no van al heap y la aritmética va en línea (ver CHANGELOG):
 `bucle_int` pasó de 2,06 s y 1241 MB a 0,13 s y 12 MB. Queda:
 
 - **Los strings, listas, dicts e instancias nunca se liberan.** Un bucle que
-  construye strings o listas temporales sigue perdiendo memoria.
+  construye strings o listas temporales sigue perdiendo memoria. (Dicts no
+  longer copy on each write, see CHANGELOG, but the copies made when a dict
+  is shared are still never freed.)
 
 Plan (cada paso se mide con `bench/jit/run_jit.ps1` contra el binario
 anterior en `orion-vm/target/base/`):
@@ -170,29 +195,15 @@ variable, which the JIT does not compile yet: `s = "greet"` then `s(2)` in
 - ~~Confirm the native path end to end~~ (done, 2026-11-07): `hola.orx` and
   `bench/jit/fib.orx` build with `Code: native (Cranelift)`. Median of 10
   runs, wall time: `hola` 83 ms interpreter, 83 ms JIT, 12.5 ms AOT; `fib`
-  2050 / 97 / 25 ms. JIT and AOT compute at the same speed; the gap is
-  start-up (see "`orion` takes ~80 ms to start").
+  2050 / 97 / 25 ms. JIT and AOT compute at the same speed; the gap was
+  start-up, ~68 ms of it the unload of `opengl32.dll` at exit, now
+  delay-loaded (see CHANGELOG): `hola` is 22 ms interpreter, 25 ms JIT.
 - **Unsupported instructions**: `CallSuper`, `AiAsk`/`AiLearn`/`AiSense`,
   `ServeHTTP`, `Breakpoint`. Only `CallSuper` matters for backend scripts.
 - **Builtins outside the JIT list** (`bridge::is_jit_builtin`) still force the
   fallback; check new ones with the survey.
 - **Memory**: needs "JIT: los objetos del heap no se liberan" (above) so the
   three modes compare fairly.
-
-## `orion` takes ~80 ms to start, the AOT executable 12.5 ms
-
-Running a one-line program costs about 83 ms with `orion file.orx` and with
-`--jit`, while `--jit` itself reports 1.5 ms from the start of its handler to
-the end (compile + run). The AOT executable links the same runtime and starts
-in 12.5 ms. So ~70 ms go before the handler or at process exit, not into
-running the program: loading the 65 MB binary, global initialization, the
-CLI dispatch, process teardown, or the antivirus scanning the binary.
-
-It matters because automation scripts are short: for them this cost is most
-of the run, and the thesis would measure it as part of the interpreter and
-JIT start-up. Path: time a `fn main` that returns at once, then each step up
-to the handler (`ORION_TRACE`-style timestamps or `samply`), and fix what
-shows up before comparing modes.
 
 ## `>` and `>=` say yes when one side is NaN
 

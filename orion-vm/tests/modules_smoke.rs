@@ -62,6 +62,22 @@ fn smoke_regex() {
 }
 
 #[test]
+fn smoke_regex_cache_no_mezcla_patrones() {
+    // Compiled patterns are cached: each call must still use its own pattern.
+    for _ in 0..3 {
+        assert!(as_bool(call("regex", "is_match", vec![s("abc"), s(r"^[a-z]+$")])));
+        assert!(!as_bool(call("regex", "is_match", vec![s("abc"), s(r"^\d+$")])));
+    }
+    // More patterns than the cache holds: it starts over and keeps working.
+    for k in 0..300 {
+        let p = format!("^x{{{k}}}$");
+        assert!(as_bool(call("regex", "is_match", vec![s(&"x".repeat(k)), s(&p)])), "patron {p}");
+    }
+    let err = modules::call("regex", "is_match", vec![s("a"), s("(")]).expect_err("patron invalido");
+    assert!(err.contains("invalid pattern"), "{err}");
+}
+
+#[test]
 fn smoke_excel_stats() {
     let row = |x: i64| {
         let mut m = HashMap::new();
@@ -374,6 +390,17 @@ fn smoke_csv_roundtrip() {
 }
 
 #[test]
+fn smoke_csv_write_lista_vacia() {
+    // A batch with no rows writes an empty file; it used to be an error.
+    let mut p = std::env::temp_dir();
+    p.push(format!("orion_smoke_csv_vacio_{}.csv", std::process::id()));
+    let path = p.to_str().unwrap().to_string();
+    assert!(ok("csv", "write", vec![s(&path), EvalValue::List(vec![])]), "csv.write []");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn smoke_csv_headers_de_un_archivo() {
     // BOM, comillas y una fila rota más abajo: solo se lee la cabecera.
     let mut p = std::env::temp_dir();
@@ -478,6 +505,31 @@ fn smoke_pdf() {
     assert!(ok("pdf", "create", vec![s(&path), s("Reporte Orion")]), "pdf.create");
     assert!(std::path::Path::new(&path).exists(), "el PDF debió generarse");
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn smoke_pdf_fecha_valida_y_reproducible() {
+    // printpdf wrote the month by name (D:2026November25...), not a valid PDF date.
+    let ruta = |n: &str| {
+        let mut p = std::env::temp_dir();
+        p.push(format!("orion_smoke_fecha_{n}_{}.pdf", std::process::id()));
+        p.to_str().unwrap().to_string()
+    };
+    let filas = || EvalValue::List(vec![
+        EvalValue::List(vec![s("agencia"), s("total")]),
+        EvalValue::List(vec![s("Lima"), s("10.50")]),
+    ]);
+    let (a, b) = (ruta("a"), ruta("b"));
+    std::env::set_var("SOURCE_DATE_EPOCH", "1764000000");
+    assert!(ok("pdf", "report", vec![s(&a), s("Ventas"), filas()]), "pdf.report a");
+    assert!(ok("pdf", "report", vec![s(&b), s("Ventas"), filas()]), "pdf.report b");
+    std::env::remove_var("SOURCE_DATE_EPOCH");
+    let (ba, bb) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let texto = String::from_utf8_lossy(&ba);
+    assert!(texto.contains("/CreationDate(D:20251124160000+00'00')"), "fecha: {texto}");
+    assert_eq!(ba, bb, "con SOURCE_DATE_EPOCH el PDF sale igual byte a byte");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
 }
 
 #[test]

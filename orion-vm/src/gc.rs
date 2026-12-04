@@ -168,7 +168,7 @@ fn mark_roots(roots: &[Value]) -> Reachable {
                 }
             }
             Value::Dict(map) => {
-                work.extend(map.into_values());
+                work.extend(map.values().cloned());
             }
             Value::Closure { env, .. } => {
                 if reach.envs.insert(Rc::as_ptr(&env)) {

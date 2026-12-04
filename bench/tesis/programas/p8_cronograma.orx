@@ -1,0 +1,39 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "csv"
+
+-- P8: French-method payment schedule for each credit, exported to CSV.
+fn cuota_fija(monto, i, n) {
+    factor = 1.0
+    k = 0
+    while k < n {
+        factor = factor * (1.0 + i)
+        k = k + 1
+    }
+    return monto * i * factor / (factor - 1.0)
+}
+
+cronograma = []
+intereses = 0.0
+for c in csv.read("creditos.csv") {
+    monto = float(c["monto"])
+    i = float(c["tasa_anual"]) / 12.0
+    n = int(c["plazo_meses"])
+    cuota = cuota_fija(monto, i, n)
+    saldo = monto
+    mes = 1
+    while mes <= n {
+        interes = saldo * i
+        amortizacion = cuota - interes
+        saldo = saldo - amortizacion
+        if mes == n {
+            saldo = 0.0
+        }
+        intereses = intereses + interes
+        cronograma.push([c["id"], mes, round(cuota, 2), round(interes, 2), round(amortizacion, 2), round(saldo, 2)])
+        mes = mes + 1
+    }
+}
+
+csv.write("out_p8_cronograma.csv", [["credito", "cuota_n", "cuota", "interes", "amortizacion", "saldo"]] + cronograma)
+show "cuotas=${len(cronograma)} intereses=${round(intereses, 2)}"

@@ -1,0 +1,27 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "json"
+use "csv"
+use "excel"
+use "fs"
+
+-- P7: converts a batch of JSON records to CSV and to a spreadsheet.
+registros = json.parse(fs.read("registros.json"))
+
+filas = []
+total = 0.0
+for r in registros {
+    filas.push({
+        id: r["id"],
+        cliente: r["cliente"],
+        agencia: r["agencia"],
+        producto: r["producto"],
+        mes: r["fecha"][0:7],
+        monto: r["monto"]
+    })
+    total = total + r["monto"]
+}
+
+csv.write("out_p7_registros.csv", filas)
+excel.write("out_p7_registros.xlsx", filas, "Registros")
+show "registros=${len(filas)} total=${round(total, 2)} filas_excel=${len(excel.read("out_p7_registros.xlsx"))}"

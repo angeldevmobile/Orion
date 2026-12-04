@@ -1,0 +1,25 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "json"
+use "template"
+use "fs"
+
+-- P5: writes a due-date notice for each client from a template; nothing is sent.
+clientes = json.parse(fs.read("clientes.json"))
+plantilla = fs.read("aviso.txt")
+
+avisos = []
+por_agencia = {}
+for c in clientes {
+    avisos.push(template.render(plantilla, c, {escape: "none"}))
+    a = c["agencia"]
+    if por_agencia.has_key(a) {
+        por_agencia[a] = por_agencia[a] + 1
+    } else {
+        por_agencia[a] = 1
+    }
+}
+
+fs.write("out_p5_avisos.txt", avisos.join("\n"))
+fs.write("out_p5_resumen.json", json.forge(por_agencia))
+show "avisos=${len(avisos)} agencias=${len(por_agencia)}"

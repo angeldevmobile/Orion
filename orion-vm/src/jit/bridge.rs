@@ -8,6 +8,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use crate::bytecode::{FunctionDef, ShapeDef};
+use crate::eval_value::EvalValue;
 use crate::instruction::Instruction;
 use crate::value::Value;
 use crate::vm::VM;
@@ -15,6 +16,7 @@ use crate::vm::VM;
 use super::runtime::{
     alloc_val, fallar, cstr_to_str, string_to_cptr, decode_val, OrionVal, TAG_BOOL, TAG_DICT, TAG_FLOAT,
     TAG_INT, TAG_LIST, TAG_NULL, TAG_STR, TAG_DECIMAL, alloc_decimal, decimal_of,
+    alloc_dict, dict_ref, val_to_display, JitDict,
 };
 
 /// Marcador de una función de módulo `.orx` ejecutable vía VM.
@@ -31,6 +33,8 @@ pub struct ModuleCtx {
 thread_local! {
     /// Referencias a funciones de módulo: (contexto, nombre de la función).
     static VM_FN_REFS: RefCell<Vec<(Rc<ModuleCtx>, String)>> = RefCell::new(Vec::new());
+    /// The VM that runs bridged builtins (see `rt_call_builtin`).
+    static BUILTIN_VM: RefCell<Option<VM>> = const { RefCell::new(None) };
 }
 
 pub fn load_orx_module_jit(path: &str) -> i64 {
@@ -65,15 +69,14 @@ pub fn load_orx_module_jit(path: &str) -> i64 {
         globals,
     });
 
-    let mut entries: Vec<(String, i64)> = Vec::new();
+    let mut map = JitDict::new();
     for fname in ctx.functions.keys() {
-        entries.push((fname.clone(), make_vmfn(&ctx, fname)));
+        map.insert(fname.clone(), make_vmfn(&ctx, fname));
     }
     for (k, v) in &ctx.globals {
-        entries.push((k.clone(), value_to_orion(v)));
+        map.insert(k.clone(), value_to_orion(v));
     }
-    let raw = Box::into_raw(Box::new(entries)) as i64;
-    alloc_val(TAG_DICT, raw, 0.0)
+    alloc_dict(map)
 }
 
 /// Registra una función de módulo y devuelve un `OrionVal` TAG_VMFN que la apunta.
@@ -125,10 +128,10 @@ pub fn orion_to_value(ptr: i64) -> Value {
                 Value::list(items.iter().map(|&p| orion_to_value(p)).collect())
             }
             TAG_DICT => {
-                let entries = &*(v.data_i as *const Vec<(String, i64)>);
+                let entries = dict_ref(v.data_i);
 
-                if let Some((_, marca)) = entries.iter().find(|(k, _)| k == "__native_module__") {
-                    return Value::Module(crate::jit::runtime::val_to_display(&decode_val(*marca)));
+                if let Some(marca) = entries.get("__native_module__") {
+                    return Value::Module(val_to_display(&decode_val(*marca)));
                 }
 
                 let mut map: IndexMap<String, Value> = IndexMap::new();
@@ -139,7 +142,7 @@ pub fn orion_to_value(ptr: i64) -> Value {
                     }
                     map.insert(k.clone(), orion_to_value(*p));
                 }
-                Value::Dict(map)
+                Value::dict(map)
             }
             _ => Value::Null,
         }
@@ -162,14 +165,63 @@ pub fn value_to_orion(v: &Value) -> i64 {
             alloc_val(TAG_LIST, raw, 0.0)
         }
         Value::Dict(map) => {
-            let entries: Vec<(String, i64)> =
-                map.iter().map(|(k, val)| (k.clone(), value_to_orion(val))).collect();
-            let raw = Box::into_raw(Box::new(entries)) as i64;
-            alloc_val(TAG_DICT, raw, 0.0)
+            alloc_dict(map.iter().map(|(k, val)| (k.clone(), value_to_orion(val))).collect())
         }
         // A module returned by a module (`excel.f`) stays usable as a module.
         Value::Module(name) => crate::jit::runtime::native_module_val(name),
         // Cierres, instancias, etc. no se puentean.
+        _ => alloc_val(TAG_NULL, 0, 0.0),
+    }
+}
+
+//     OrionVal ↔ EvalValue (stdlib modules)
+
+/// Same as `value_to_eval(orion_to_value(p))` in one pass: going through
+/// `Value` doubled the cost of passing 100k rows to csv/json/excel.
+pub fn orion_to_eval(ptr: i64) -> EvalValue {
+    unsafe {
+        let v = decode_val(ptr);
+        match v.tag {
+            TAG_INT => EvalValue::Int(v.data_i),
+            TAG_FLOAT => EvalValue::Float(v.data_f),
+            TAG_DECIMAL => EvalValue::Decimal(decimal_of(&v)),
+            TAG_BOOL => EvalValue::Bool(v.data_i != 0),
+            TAG_STR => EvalValue::Str(cstr_to_str(v.data_i).to_string()),
+            TAG_LIST => EvalValue::List((*(v.data_i as *const Vec<i64>)).iter().map(|&p| orion_to_eval(p)).collect()),
+            TAG_DICT => {
+                let map = dict_ref(v.data_i);
+                if let Some(marca) = map.get("__native_module__") {
+                    return EvalValue::Module(val_to_display(&decode_val(*marca)));
+                }
+                let mut m = IndexMap::with_capacity(map.len());
+                for (k, &p) in map {
+                    if decode_val(p).tag == TAG_VMFN { continue; }
+                    m.insert(k.clone(), orion_to_eval(p));
+                }
+                EvalValue::Dict(m)
+            }
+            _ => EvalValue::Null,
+        }
+    }
+}
+
+/// Same as `value_to_orion(&eval_to_value(e))` in one pass.
+pub fn eval_to_orion(e: EvalValue) -> i64 {
+    match e {
+        EvalValue::Int(n) => alloc_val(TAG_INT, n, 0.0),
+        EvalValue::Float(f) => alloc_val(TAG_FLOAT, 0, f),
+        EvalValue::Decimal(d) => alloc_decimal(d),
+        EvalValue::Bool(b) => alloc_val(TAG_BOOL, b as i64, 0.0),
+        EvalValue::Str(s) => alloc_val(TAG_STR, string_to_cptr(s), 0.0),
+        EvalValue::Module(name) => crate::jit::runtime::native_module_val(&name),
+        EvalValue::List(items) => {
+            // Not `into_iter().collect()`: it would reuse the EvalValue buffer
+            // (~10x bigger) for the i64s, and JIT lists are never freed.
+            let mut elems: Vec<i64> = Vec::with_capacity(items.len());
+            for item in items { elems.push(eval_to_orion(item)); }
+            alloc_val(TAG_LIST, Box::into_raw(Box::new(elems)) as i64, 0.0)
+        }
+        EvalValue::Dict(map) => alloc_dict(map.into_iter().map(|(k, v)| (k, eval_to_orion(v))).collect()),
         _ => alloc_val(TAG_NULL, 0, 0.0),
     }
 }
@@ -223,18 +275,71 @@ fn mutates_first_arg(name: &str) -> bool {
 
 /// Builtins de lista sobre el `Vec` del JIT, sin copiarlo a la VM (eso hacía
 /// cada `push` O(n)). Misma semántica que `VM::call_builtin`.
+/// str/int/float/round on ints, floats and strings, as `VM::call_builtin` does
+/// them; anything else (decimals, bad types) goes to the VM for its message.
+fn conversion_directa(name: &str, v: &OrionVal, args: &[i64]) -> Option<i64> {
+    let num = || match v.tag { TAG_INT => Some(v.data_i as f64), TAG_FLOAT => Some(v.data_f), _ => None };
+    match (name, args.len(), v.tag) {
+        ("str", 1, TAG_INT | TAG_FLOAT | TAG_STR | TAG_BOOL | TAG_NULL) =>
+            Some(alloc_val(TAG_STR, string_to_cptr(val_to_display(v)), 0.0)),
+        ("int", 1, TAG_INT) => Some(args[0]),
+        ("int", 1, TAG_FLOAT) => Some(alloc_val(TAG_INT, v.data_f as i64, 0.0)),
+        ("int", 1, TAG_STR) => {
+            let s = unsafe { cstr_to_str(v.data_i) };
+            Some(match s.parse::<i64>() {
+                Ok(n) => alloc_val(TAG_INT, n, 0.0),
+                Err(_) => fallar(format!("Cannot convert '{}' to int", s)),
+            })
+        }
+        ("float", 1, TAG_INT | TAG_FLOAT) => Some(alloc_val(TAG_FLOAT, 0, num()?)),
+        ("float", 1, TAG_STR) => {
+            let s = unsafe { cstr_to_str(v.data_i) };
+            Some(match s.parse::<f64>() {
+                Ok(f) => alloc_val(TAG_FLOAT, 0, f),
+                Err(_) => fallar(format!("Cannot convert '{}' to float", s)),
+            })
+        }
+        ("round", 1, TAG_INT | TAG_FLOAT) => Some(alloc_val(TAG_INT, num()?.round() as i64, 0.0)),
+        ("round", 2, TAG_INT | TAG_FLOAT) => {
+            let d = unsafe { decode_val(args[1]) };
+            let digits = match d.tag { TAG_INT => d.data_i, TAG_FLOAT => d.data_f as i64, _ => 0 };
+            let factor = 10_f64.powi(digits as i32);
+            Some(alloc_val(TAG_FLOAT, 0, (num()? * factor).round() / factor))
+        }
+        _ => None,
+    }
+}
+
 fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
     let primero = *args.first()?;
     let v = unsafe { decode_val(primero) };
     let null = || alloc_val(TAG_NULL, 0, 0.0);
+    if let Some(r) = conversion_directa(name, &v, args) { return Some(r); }
     match (v.tag, name, args.len()) {
         (TAG_STR, "len", 1) => {
             let n = unsafe { cstr_to_str(v.data_i) }.len();
             Some(alloc_val(TAG_INT, n as i64, 0.0))
         }
-        (TAG_DICT, "len", 1) => {
-            let n = unsafe { &*(v.data_i as *const Vec<(String, i64)>) }.len();
-            Some(alloc_val(TAG_INT, n as i64, 0.0))
+        // Dict reads on the JIT's map: through the VM they copied the dict.
+        (TAG_DICT, _, _) => {
+            let map = unsafe { dict_ref(v.data_i) };
+            match (name, args.len()) {
+                ("len", 1) => Some(alloc_val(TAG_INT, map.len() as i64, 0.0)),
+                ("has_key" | "contains", 2) => {
+                    let key = val_to_display(&unsafe { decode_val(args[1]) });
+                    Some(alloc_val(TAG_BOOL, map.contains_key(&key) as i64, 0.0))
+                }
+                ("keys", 1) => {
+                    let keys: Vec<i64> = map.keys()
+                        .map(|k| alloc_val(TAG_STR, string_to_cptr(k.clone()), 0.0)).collect();
+                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(keys)) as i64, 0.0))
+                }
+                ("values", 1) => {
+                    let vals: Vec<i64> = map.values().copied().collect();
+                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(vals)) as i64, 0.0))
+                }
+                _ => None,
+            }
         }
         (TAG_LIST, _, _) => {
             let items = unsafe { &mut *(v.data_i as *mut Vec<i64>) };
@@ -253,6 +358,19 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
             }
         }
         _ => None,
+    }
+}
+
+/// `math.f(args)` through the VM's math functions, on the helper VM.
+pub fn call_math(fname: &str, args: &[i64]) -> i64 {
+    let vm_args: Vec<Value> = args.iter().map(|&p| orion_to_value(p)).collect();
+    let vm = BUILTIN_VM.with(|c| c.borrow_mut().take()).unwrap_or_else(|| VM::new(
+        vec![Instruction::Halt], vec![0], IndexMap::new(), IndexMap::new(), IndexMap::new()));
+    let r = vm.call_math_builtin(fname, vm_args);
+    BUILTIN_VM.with(|c| *c.borrow_mut() = Some(vm));
+    match r {
+        Ok(v) => value_to_orion(&v),
+        Err(e) => fallar(e),
     }
 }
 
@@ -275,14 +393,17 @@ pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
         None
     };
 
-    let mut vm = VM::new(
+    // One helper VM per thread: building one per call cost ~1 µs, more than most builtins.
+    // Taken out while in use, so a builtin that calls back in gets a fresh one.
+    let mut vm = BUILTIN_VM.with(|c| c.borrow_mut().take()).unwrap_or_else(|| VM::new(
         vec![Instruction::Halt],
         vec![0],
         IndexMap::new(),
         IndexMap::new(),
         IndexMap::new(),
-    );
+    ));
     let result = vm.call_builtin(&name, vm_args);
+    BUILTIN_VM.with(|c| *c.borrow_mut() = Some(vm));
 
     // Write-back: reflejar la mutación en el OrionVal-lista original.
     if let Some(Value::List(rc)) = list_handle {

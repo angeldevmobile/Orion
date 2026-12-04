@@ -33,3 +33,7 @@ Page-Orion-Doumentation/
 # Salidas de bench/jit/run_jit.ps1
 antes.txt
 despues.txt
+
+# Thesis bench: generated data and AOT binaries (gen_datos.py, --build)
+bench/tesis/datos/
+bench/tesis/bin/

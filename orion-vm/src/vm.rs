@@ -485,6 +485,19 @@ impl VM {
         Ok(false)
     }
 
+    /// `d[k] = v` is `LoadVar d .. SetIndex; StoreVar d`: drops the variable's own
+    /// reference to the dict so the write does not copy it; StoreVar puts it back.
+    fn release_store_target(&mut self, map: &Rc<IndexMap<String, Value>>) {
+        let Some(frame) = self.call_stack.last_mut() else { return };
+        let Some(Instruction::StoreVar(name)) = frame.instructions.get(frame.ip) else { return };
+        if frame.consts.contains(name) { return; }
+        if let Some(slot) = frame.vars.get_mut(name) {
+            if matches!(slot, Value::Dict(m) if Rc::ptr_eq(m, map)) {
+                *slot = Value::Null;
+            }
+        }
+    }
+
     /// Lleva el error al `attempt` abierto más cercano, si lo hay.
     fn recover(&mut self, e: String) -> Result<bool, String> {
         if let Some(handler) = self.error_handlers.pop() {
@@ -835,7 +848,8 @@ impl VM {
                     // Dicts son por valor: insertamos y devolvemos el dict modificado;
                     // AssignAttr lo re-asigna a la variable (igual que v["k"] = val).
                     Value::Dict(mut map) => {
-                        map.insert(attr.clone(), val);
+                        self.release_store_target(&map);
+                        Rc::make_mut(&mut map).insert(attr.clone(), val);
                         self.value_stack.push(Value::Dict(map));
                     }
                     _ => return Err(format!(
@@ -966,6 +980,8 @@ impl VM {
                                 };
                                 Value::list(parts)
                             }
+                            // Splits on \n or \r\n, with no empty item after a final newline.
+                            "lines" => Value::list(s.lines().map(|l| Value::Str(l.to_string())).collect()),
                             "replace" => {
                                 let mut it = args.into_iter();
                                 let from = it.next().ok_or("string.replace() expects 2 arguments")?;
@@ -994,13 +1010,11 @@ impl VM {
                                 let sliced: String = s.chars().skip(start).take(end - start).collect();
                                 Value::Str(sliced)
                             }
-                            "repeat" => {
-                                let n = match args.into_iter().next() {
-                                    Some(Value::Int(n)) => n as usize,
-                                    _ => return Err("string.repeat() expects an int".to_string()),
-                                };
-                                Value::Str(s.repeat(n))
-                            }
+                            // A negative count was cast to a huge usize and aborted the process.
+                            "repeat" => match args.into_iter().next() {
+                                Some(Value::Int(n)) if n >= 0 => Value::Str(s.repeat(n as usize)),
+                                _ => return Err("string.repeat() expects a non-negative int".to_string()),
+                            },
                             "to_int" | "parse_int" => {
                                 match s.trim().parse::<i64>() {
                                     Ok(n) => Value::Int(n),
@@ -1262,7 +1276,7 @@ impl VM {
                 for (key, val) in pairs.into_iter().rev() {
                     map.insert(key, val);
                 }
-                self.value_stack.push(Value::Dict(map));
+                self.value_stack.push(Value::dict(map));
             }
             Instruction::GetIndex => {
                 let idx = self.pop()?;
@@ -1327,7 +1341,8 @@ impl VM {
                             Value::Str(s) => s,
                             other => other.to_string(),
                         };
-                        map.insert(key, val);
+                        self.release_store_target(&map);
+                        Rc::make_mut(&mut map).insert(key, val);
                         self.value_stack.push(Value::Dict(map));
                     }
                     _ => return Err("SetIndex: unsupported type".to_string()),
@@ -1810,7 +1825,7 @@ impl VM {
             }
         }
 
-        Ok(Value::Dict(ns))
+        Ok(Value::dict(ns))
     }
 
     /// Módulo math builtin con funciones nativas Rust.
@@ -1825,42 +1840,13 @@ impl VM {
         ns.insert("PHI".to_string(), Value::Float(1.6180339887498948));
         ns.insert("INF".to_string(), Value::Float(f64::INFINITY));
 
-        // Registrar funciones builtin en self.functions
-        let math_fns: &[(&str, &[&str])] = &[
-            ("sqrt",     &["x"]),
-            ("abs",      &["x"]),
-            ("floor",    &["x"]),
-            ("ceil",     &["x"]),
-            ("round",    &["x"]),
-            ("sin",      &["x"]),
-            ("cos",      &["x"]),
-            ("tan",      &["x"]),
-            ("log",      &["x"]),
-            ("log10",    &["x"]),
-            ("log2",     &["x"]),
-            ("exp",      &["x"]),
-            ("pow",      &["a", "b"]),
-            ("max",      &["a", "b"]),
-            ("min",      &["a", "b"]),
-            ("clamp",    &["x", "lo", "hi"]),
-            ("factorial",&["n"]),
-            ("sign",     &["x"]),
-            ("degrees",  &["r"]),
-            ("radians",  &["d"]),
-            ("hypot",    &["a", "b"]),
-            ("rand",     &[]),
-            ("randint",  &["a", "b"]),
-        ];
-
-        for (fname, _params) in math_fns {
-            let key = format!("__math__{}", fname);
-            ns.insert(fname.to_string(), Value::Str(key.clone()));
-            // Registrar función con un body especial: usamos la instrucción Call con nombre especial
-            // La VM resolverá __math__X directamente en call_value / Call handler
+        // Each function is a "__math__name" marker that call_value resolves.
+        for fname in MATH_FNS {
+            ns.insert(fname.to_string(), Value::Str(format!("__math__{fname}")));
         }
 
 
-        Value::Dict(ns)
+        Value::dict(ns)
     }
 
     /// Invoca un callable por nombre (string) con los argumentos dados
@@ -1918,7 +1904,7 @@ impl VM {
         let mut result = Vec::with_capacity(data.len());
         for row in &data {
             let mut new_row = match row {
-                Value::Dict(m) => m.clone(),
+                Value::Dict(m) => (**m).clone(),
                 other => return Err(format!(
                     "excel.compute: each row must be a dict, got {:?}", other
                 )),
@@ -1928,13 +1914,13 @@ impl VM {
                 let computed = self.call_value(fn_val, vec![row.clone()])?;
                 new_row.insert(col_name.clone(), computed);
             }
-            result.push(Value::Dict(new_row));
+            result.push(Value::dict(new_row));
         }
         Ok(Value::list(result))
     }
 
     /// Dispatch de funciones math builtin
-    fn call_math_builtin(&self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+    pub(crate) fn call_math_builtin(&self, name: &str, args: Vec<Value>) -> Result<Value, String> {
         fn to_f64(v: &Value) -> Result<f64, String> {
             match v {
                 Value::Float(f) => Ok(*f),
@@ -1987,9 +1973,7 @@ impl VM {
             "factorial" => {
                 let n = match &args[0] { Value::Int(i) => *i, _ => to_f64(&args[0])? as i64 };
                 if n < 0 { return Err("factorial de negativo".into()); }
-                let mut r: i64 = 1;
-                for i in 2..=n { r *= i; }
-                Ok(Value::Int(r))
+                factorial_exacto(n).map(Value::Int)
             }
             "sign"      => {
                 let f = to_f64(&args[0])?;
@@ -2636,19 +2620,19 @@ impl VM {
         req_map.insert("path".to_string(),    Value::Str(path));
         req_map.insert("method".to_string(),  Value::Str(method));
         req_map.insert("body".to_string(),    Value::Str(body_str));
-        req_map.insert("headers".to_string(), Value::Dict(headers_map));
+        req_map.insert("headers".to_string(), Value::dict(headers_map));
         req_map.insert("ip".to_string(),      Value::Str(client_ip));
-        req_map.insert("query".to_string(),   Value::Dict(query_map));
-        req_map.insert("params".to_string(),  Value::Dict(params));
-        req_map.insert("cookies".to_string(), Value::Dict(cookies_map));
+        req_map.insert("query".to_string(),   Value::dict(query_map));
+        req_map.insert("params".to_string(),  Value::dict(params));
+        req_map.insert("cookies".to_string(), Value::dict(cookies_map));
         req_map.insert("json".to_string(),    body_json);
-        req_map.insert("form".to_string(),    Value::Dict(form_map));
+        req_map.insert("form".to_string(),    Value::dict(form_map));
         req_map.insert("files".to_string(),   Value::list(files_list));
         req_map.insert("sid".to_string(),     Value::Str(sid.clone()));
         if let Some(u) = guard_user {
             req_map.insert("user".to_string(), u);
         }
-        let req_val = Value::Dict(req_map);
+        let req_val = Value::dict(req_map);
 
         let mut early_response: Option<Value> = None;
         for mw in &middlewares {
@@ -2714,7 +2698,7 @@ impl VM {
                 // cookies: Dict → un Set-Cookie por entrada. Valor simple gana
                 // "; Path=/"; un valor con ';' trae sus atributos y va tal cual.
                 if let Some(Value::Dict(cm)) = m.get("cookies") {
-                    for (k, v) in cm {
+                    for (k, v) in cm.iter() {
                         let val = v.to_string();
                         let cookie = if val.contains(';') {
                             format!("{}={}", k, val)
@@ -3002,7 +2986,7 @@ impl VM {
             "values" => {
                 let val = args.into_iter().next().ok_or("values() expects one argument")?;
                 match val {
-                    Value::Dict(m) => Ok(Some(Value::list(m.into_values().collect()))),
+                    Value::Dict(m) => Ok(Some(Value::list(Rc::unwrap_or_clone(m).into_values().collect()))),
                     _ => Err("values(): expects a dict".to_string()),
                 }
             }
@@ -3015,6 +2999,38 @@ impl VM {
                     _ => Err("has_key(): expects a dict".to_string()),
                 }
             }
+            // The JIT and the type checker announced these; the VM had only the methods.
+            "is_empty" => match args.into_iter().next() {
+                Some(Value::List(v)) => Ok(Some(Value::Bool(v.borrow().is_empty()))),
+                Some(Value::Str(s))  => Ok(Some(Value::Bool(s.trim().is_empty()))),
+                Some(Value::Dict(m)) => Ok(Some(Value::Bool(m.is_empty()))),
+                _ => Err("is_empty(): expects a list, string or dict".to_string()),
+            },
+            "get" => {
+                let mut it = args.into_iter();
+                let (cont, key) = (it.next(), it.next());
+                let default = it.next().unwrap_or(Value::Null);
+                match (cont, key) {
+                    (Some(Value::Dict(m)), Some(k)) => Ok(Some(m.get(&k.to_string()).cloned().unwrap_or(default))),
+                    (Some(Value::List(v)), Some(Value::Int(i))) => {
+                        let v = v.borrow();
+                        let idx = if i < 0 { v.len() as i64 + i } else { i };
+                        Ok(Some(usize::try_from(idx).ok().and_then(|i| v.get(i).cloned()).unwrap_or(default)))
+                    }
+                    _ => Err("get(): expects (dict, key) or (list, index)".to_string()),
+                }
+            }
+            "repeat" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(s)), Some(Value::Int(n))) if n >= 0 => Ok(Some(Value::Str(s.repeat(n as usize)))),
+                    _ => Err("repeat(): expects (string, non-negative int)".to_string()),
+                }
+            }
+            "factorial" => match args.into_iter().next() {
+                Some(Value::Int(n)) if n >= 0 => factorial_exacto(n).map(|r| Some(Value::Int(r))),
+                _ => Err("factorial(): expects a non-negative int".to_string()),
+            },
             //    Strings                                                      
             "upper" => {
                 let val = args.into_iter().next().ok_or("upper() expects one argument")?;
@@ -3051,6 +3067,11 @@ impl VM {
                     _ => Err("split(): expects two strings".to_string()),
                 }
             }
+            "lines" => match args.into_iter().next() {
+                Some(Value::Str(text)) => Ok(Some(Value::list(
+                    text.lines().map(|l| Value::Str(l.to_string())).collect()))),
+                _ => Err("lines(): expects a string".to_string()),
+            },
             "join" => {
                 let mut it = args.into_iter();
                 let list = it.next().ok_or("join() expects 2 arguments")?;
@@ -3589,7 +3610,7 @@ fn json_to_value(v: serde_json::Value) -> Value {
             for (k, val) in map {
                 hm.insert(k, json_to_value(val));
             }
-            Value::Dict(hm)
+            Value::dict(hm)
         }
     }
 }
@@ -3659,7 +3680,7 @@ fn parse_multipart(body: &[u8], boundary: &str) -> (IndexMap<String, Value>, Vec
                     d.insert("content_type".into(), Value::Str(ctype));
                     d.insert("size".into(),         Value::Int(content.len() as i64));
                     d.insert("tmp_path".into(),     Value::Str(tmp.to_string_lossy().into_owned()));
-                    files.push(Value::Dict(d));
+                    files.push(Value::dict(d));
                 }
             }
             // Campo de texto normal.
@@ -3829,6 +3850,19 @@ fn url_decode(s: &str, plus_as_space: bool) -> String {
 
 //     Bridge Value ↔ EvalValue (para módulos stdlib en el bytecode VM)
 
+/// Functions of the `math` module; the JIT builds the same namespace.
+pub(crate) const MATH_FNS: [&str; 23] = [
+    "sqrt", "abs", "floor", "ceil", "round", "sin", "cos", "tan", "log", "log10", "log2",
+    "exp", "pow", "max", "min", "clamp", "factorial", "sign", "degrees", "radians", "hypot",
+    "rand", "randint",
+];
+
+/// n! for n >= 0, or an error past i64 (21! overflowed silently in release).
+fn factorial_exacto(n: i64) -> Result<i64, String> {
+    (2..=n).try_fold(1i64, |r, i| r.checked_mul(i))
+        .ok_or_else(|| format!("factorial({n}) does not fit in an int"))
+}
+
 pub fn value_to_eval(v: Value) -> crate::eval_value::EvalValue {
     use crate::eval_value::EvalValue as E;
     match v {
@@ -3844,7 +3878,7 @@ pub fn value_to_eval(v: Value) -> crate::eval_value::EvalValue {
             // pre-reservar evita re-hashes en tablas grandes; IndexMap→IndexMap
             // preserva el ORDEN de inserción de las claves end-to-end
             let mut m = indexmap::IndexMap::with_capacity(map.len());
-            for (k, v) in map { m.insert(k, value_to_eval(v)); }
+            for (k, v) in Rc::unwrap_or_clone(map) { m.insert(k, value_to_eval(v)); }
             E::Dict(m)
         }
         _ => E::Null,
@@ -3865,7 +3899,7 @@ pub fn eval_to_value(e: crate::eval_value::EvalValue) -> Value {
         E::Dict(map)   => {
             let mut m = indexmap::IndexMap::with_capacity(map.len());
             for (k, v) in map { m.insert(k, eval_to_value(v)); }
-            Value::Dict(m)
+            Value::dict(m)
         }
         _ => Value::Null,
     }

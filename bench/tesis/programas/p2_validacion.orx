@@ -1,0 +1,43 @@
+use "timewarp"
+show timewarp.timestamp_ns()
+use "csv"
+use "regex"
+use "validate"
+
+-- P2: checks credit applications and splits off the ones that break a rule.
+solicitudes = csv.read("solicitudes.csv")
+plazos = [6, 12, 18, 24, 36, 48, 60]
+
+validas = []
+rechazadas = []
+motivos = {}
+for s in solicitudes {
+    motivo = ""
+    if not regex.is_match(s["dni"], "^[0-9]{8}$") {
+        motivo = "dni"
+    } else if not validate.required(s["nombre"]) {
+        motivo = "nombre"
+    } else if not validate.email(s["email"]) {
+        motivo = "email"
+    } else if not validate.number(s["monto"]) or float(s["monto"]) <= 0 or float(s["monto"]) > 100000 {
+        motivo = "monto"
+    } else if not plazos.contains(s["plazo_meses"]) {
+        motivo = "plazo"
+    } else if not validate.number(s["ingreso_mensual"]) {
+        motivo = "ingreso"
+    }
+    if motivo == "" {
+        validas.push(s)
+    } else {
+        rechazadas.push({id: s["id"], motivo: motivo})
+        if motivos.has_key(motivo) {
+            motivos[motivo] = motivos[motivo] + 1
+        } else {
+            motivos[motivo] = 1
+        }
+    }
+}
+
+csv.write("out_p2_validas.csv", validas)
+csv.write("out_p2_rechazadas.csv", rechazadas)
+show "validas=${len(validas)} rechazadas=${len(rechazadas)} motivos=${motivos}"

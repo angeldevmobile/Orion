@@ -142,14 +142,10 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
                 ws.set_name(sheet_name.as_str())
                     .map_err(|e| format!("excel.write: invalid sheet name: {}", e))?;
 
-                let header_fmt = Format::new()
-                    .set_bold()
-                    .set_background_color(Color::RGB(0x2D5F8A))
-                    .set_font_color(Color::White);
-
+                // Plain cells: the look is the developer's choice (excel.write_styled).
                 if !headers.is_empty() {
                     for (col, h) in headers.iter().enumerate() {
-                        ws.write_with_format(0, col as u16, h.as_str(), &header_fmt)
+                        ws.write(0, col as u16, h.as_str())
                             .map_err(|e| format!("excel.write: cabecera col {}: {}", col, e))?;
                     }
                 }
@@ -171,13 +167,6 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
                         _ => {}
                     }
                 }
-
-                if !headers.is_empty() {
-                    for col_idx in 0..headers.len() {
-                        ws.set_column_width(col_idx as u16, 18.0)
-                            .map_err(|e| format!("excel.write: ancho col {}: {}", col_idx, e))?;
-                    }
-                }
             } // ws borrow termina aquí
 
             wb.save(&path).map_err(|e| format!("excel.write: error guardando '{}': {}", path, e))?;
@@ -196,10 +185,6 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
             };
 
             let mut wb = Workbook::new();
-            let header_fmt = Format::new()
-                .set_bold()
-                .set_background_color(Color::RGB(0x2D5F8A))
-                .set_font_color(Color::White);
 
             // Las hojas salen en el orden en que el developer las escribió.
             let sheet_names: Vec<String> = sheets_map.keys().cloned().collect();
@@ -222,7 +207,7 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
 
                     if !headers.is_empty() {
                         for (col, h) in headers.iter().enumerate() {
-                            ws.write_with_format(0, col as u16, h.as_str(), &header_fmt)
+                            ws.write(0, col as u16, h.as_str())
                                 .map_err(|e| format!("excel.write_multi: {}", e))?;
                         }
                     }
