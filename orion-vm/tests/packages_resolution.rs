@@ -11,11 +11,10 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// Cargo gives the binary's path; guessing it from current_exe() broke when
+// newer Cargo moved test executables out of target/<profile>/deps.
 fn orion_bin() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    if p.ends_with("deps") { p.pop(); }
-    p.join(if cfg!(windows) { "orion.exe" } else { "orion" })
+    PathBuf::from(env!("CARGO_BIN_EXE_orion"))
 }
 
 /// Cada test trabaja en su propio árbol para no pisarse con los demás.
