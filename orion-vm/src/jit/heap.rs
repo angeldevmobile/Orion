@@ -1,7 +1,8 @@
 //! Heap of the JIT/AOT. Objects live in 64 KiB pages that hold blocks of one
 //! kind and one size; each thread fills its own pages, so allocating is a
 //! bump with no lock. The collector marks what the program still reaches
-//! (precise on the heap, conservative on the stack); sweeping comes next.
+//! (precise on the heap, conservative on the stack); each page is swept when
+//! its pool needs room, its dead blocks going to a free list in the page.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +39,8 @@ pub(crate) enum Kind {
 #[repr(C)]
 pub(crate) struct Page {
     pub(crate) kind: Kind,
+    /// Pool the page belongs to, or `NO_POOL` while it is empty and unused.
+    pool: u8,
     pub(crate) block_size: u32,
     /// ceil(2^32 / block_size): a block's index is `(offset * magic) >> 32`,
     /// exact for every block start of the page, with no division.
@@ -49,6 +52,13 @@ pub(crate) struct Page {
     /// One bit per block (64 KiB / 16 B = 4096 blocks at most).
     marks: [u64; MARK_WORDS],
 }
+
+const NO_POOL: u8 = u8::MAX;
+
+/// First word of a free block; the second links to the next free block.
+/// Tracing skips such a block, and a sweep does not drop it twice. No live
+/// object starts with it: an `OrionVal` starts with its small tag.
+const FREE: usize = 0xF4EE_B10C_F4EE_B10D;
 
 /// Blocks start past the header, on a 64-byte line.
 const HEADER: usize = (std::mem::size_of::<Page>() + 63) & !63;
@@ -82,10 +92,12 @@ const INSTANCE: usize = VAL + 3;
 const TASK: usize = VAL + 4;
 const POOLS: usize = VAL + 5;
 
-/// Bump range of the page a pool is filling. Empty (0, 0) sends the first
-/// allocation to the slow path.
+/// Where a pool allocates: its page's free list, then its bump range.
+/// All zero sends the next allocation to the slow path.
 #[derive(Clone, Copy)]
-struct Pool { bump: usize, end: usize }
+struct Pool { free: usize, bump: usize, end: usize }
+
+const NO_RANGE: Pool = Pool { free: 0, bump: 0, end: 0 };
 
 struct Local {
     pools: [Pool; POOLS],
@@ -98,12 +110,21 @@ struct Local {
     /// Live bytes found by the last collection: the next one waits for as
     /// many new bytes, so the work per byte allocated stays constant.
     threshold: usize,
+    /// Chunks of this thread: only it sweeps their pages.
+    own_chunks: Vec<usize>,
+    /// Pages per pool marked by the last collection and not swept yet.
+    unswept: [Vec<usize>; POOLS],
+    /// Pages swept while looking for an empty one: (page, free list, free blocks).
+    ready: [Vec<(usize, usize, usize)>; POOLS],
+    /// Pages with no live block, for any pool.
+    empty: Vec<usize>,
 }
 
 thread_local! {
     static LOCAL: UnsafeCell<Local> = const { UnsafeCell::new(Local {
-        pools: [Pool { bump: 0, end: 0 }; POOLS], next_page: 0, chunk_end: 0, chunk: 0,
-        since_gc: 0, threshold: 0,
+        pools: [NO_RANGE; POOLS], next_page: 0, chunk_end: 0, chunk: 0,
+        since_gc: 0, threshold: 0, own_chunks: Vec::new(),
+        unswept: [const { Vec::new() }; POOLS], ready: [const { Vec::new() }; POOLS], empty: Vec::new(),
     }) };
     /// Highest stack address of the running program; 0 = not inside one.
     static STACK_BASE: Cell<usize> = const { Cell::new(0) };
@@ -171,6 +192,11 @@ fn page_of(addr: usize) -> *mut Page {
 fn alloc_in(pool: usize, size: usize, kind: Kind) -> usize {
     LOCAL.with(|l| unsafe {
         let p = &mut (*l.get()).pools[pool];
+        let f = p.free;
+        if f != 0 {
+            p.free = *((f + 8) as *const usize);
+            return f;
+        }
         let a = p.bump;
         if a + size <= p.end {
             p.bump = a + size;
@@ -181,7 +207,7 @@ fn alloc_in(pool: usize, size: usize, kind: Kind) -> usize {
     })
 }
 
-/// Gives `pool` a new page and returns its first block.
+/// Finds `pool` room: a page swept now, an empty page, or a new one.
 #[cold]
 #[inline(never)]
 fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
@@ -189,6 +215,69 @@ fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
     if old.end != 0 {
         unsafe { (*page_of(old.end - 1)).top = old.bump };
     }
+    loop {
+        let (page, free, n) = if let Some(r) = l.ready[pool].pop() {
+            r
+        } else if let Some(page) = l.unswept[pool].pop() {
+            match unsafe { sweep(page) } {
+                Some((free, n)) => (page, free, n),
+                None => { l.empty.push(page); continue; }
+            }
+        } else {
+            break;
+        };
+        let p = unsafe { &*(page as *const Page) };
+        if free != 0 || p.top + size <= p.end {
+            grew(l, n * size + (p.end - p.top));
+            l.pools[pool] = Pool { free, bump: p.top, end: p.end };
+            return take(l, pool, size);
+        }
+    }
+    if l.empty.is_empty() {
+        // Sweep the other pools now, which they would do anyway before the
+        // next collection: their empty pages can serve this one.
+        for q in 0..POOLS {
+            while let Some(page) = l.unswept[q].pop() {
+                match unsafe { sweep(page) } {
+                    Some((free, n)) => l.ready[q].push((page, free, n)),
+                    None => l.empty.push(page),
+                }
+            }
+        }
+    }
+    let page = match l.empty.pop() {
+        Some(page) => page,
+        None => new_page(l),
+    };
+    let first = page + HEADER;
+    let end = first + (PAGE_SIZE - HEADER) / size * size;
+    unsafe {
+        (page as *mut Page).write(Page {
+            kind, pool: pool as u8, block_size: size as u32, magic: magic(size), first, end,
+            top: first, marks: [0; MARK_WORDS],
+        });
+    }
+    grew(l, end - first);
+    l.pools[pool] = Pool { free: 0, bump: first, end };
+    take(l, pool, size)
+}
+
+/// A block of `pool`, which has room.
+#[inline]
+fn take(l: &mut Local, pool: usize, size: usize) -> usize {
+    let p = &mut l.pools[pool];
+    if p.free != 0 {
+        let f = p.free;
+        p.free = unsafe { *((f + 8) as *const usize) };
+        f
+    } else {
+        p.bump += size;
+        p.bump - size
+    }
+}
+
+/// A page never used, from this thread's chunk; takes a new chunk if needed.
+fn new_page(l: &mut Local) -> usize {
     if l.next_page == l.chunk_end {
         let bytes = PAGE_SIZE * PAGES_PER_CHUNK;
         let layout = std::alloc::Layout::from_size_align(bytes, PAGE_SIZE).unwrap();
@@ -197,24 +286,58 @@ fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
         let mut chunks = CHUNKS.lock().unwrap();
         l.chunk = chunks.len();
         chunks.push(Chunk { start, used: start });
+        l.own_chunks.push(start);
         l.next_page = start;
         l.chunk_end = start + bytes;
     }
     let page = l.next_page;
     l.next_page += PAGE_SIZE;
-    let first = page + HEADER;
-    let end = first + (PAGE_SIZE - HEADER) / size * size;
-    unsafe {
-        (page as *mut Page).write(Page {
-            kind, block_size: size as u32, magic: magic(size), first, end, top: first + size,
-            marks: [0; MARK_WORDS],
-        });
-    }
-    // The header is written before the page counts as used.
+    // The header is written before a collection can see the page: no
+    // safepoint between here and the caller's write.
+    unsafe { (page as *mut Page).write(Page {
+        kind: Kind::Bytes, pool: NO_POOL, block_size: 16, magic: magic(16), first: page + HEADER,
+        end: page + HEADER, top: page + HEADER, marks: [0; MARK_WORDS],
+    }) };
     CHUNKS.lock().unwrap()[l.chunk].used = l.next_page;
-    l.pools[pool] = Pool { bump: first + size, end };
-    grew(l, PAGE_SIZE);
-    first
+    page
+}
+
+/// Frees the unmarked blocks of a marked page into its free list, lowest
+/// address first; returns the list and its length. `None`: no block is live,
+/// the whole page is free.
+unsafe fn sweep(page: usize) -> Option<(usize, usize)> {
+    let p = &mut *(page as *mut Page);
+    let bs = p.block_size as usize;
+    let n = (p.top - p.first) / bs;
+    let mut head = 0;
+    let mut freed = 0;
+    let mut live = false;
+    for b in (0..n).rev() {
+        if p.marks[b / 64] & (1 << (b % 64)) != 0 { live = true; continue; }
+        let a = p.first + b * bs;
+        let w = a as *mut usize;
+        if *w != FREE { drop_block(p.kind, a); }
+        *w = FREE;
+        *w.add(1) = head;
+        head = a;
+        freed += 1;
+    }
+    if live { return Some((head, freed)); }
+    p.pool = NO_POOL;
+    p.top = p.first;
+    None
+}
+
+/// Runs the destructor of a dead block: lists, dicts and instances own
+/// buffers of the system allocator.
+unsafe fn drop_block(kind: Kind, a: usize) {
+    match kind {
+        Kind::List => std::ptr::drop_in_place(a as *mut Vec<i64>),
+        Kind::Dict => std::ptr::drop_in_place(a as *mut JitDict),
+        Kind::Instance => std::ptr::drop_in_place(a as *mut OrionInstance),
+        Kind::Task => std::ptr::drop_in_place(a as *mut Arc<JitTask>),
+        Kind::Val | Kind::Bytes => {}
+    }
 }
 
 /// Counts new heap bytes and asks for a collection past the threshold.
@@ -444,6 +567,8 @@ impl Marker {
     }
 
     unsafe fn scan(&mut self, p: usize) {
+        // A free block a stack word happened to point at.
+        if *(p as *const usize) == FREE { return; }
         {
             match (*page_of(p)).kind {
                 Kind::Val => {
@@ -471,7 +596,8 @@ fn prefetch(p: usize) {
 }
 
 /// Marks from the roots: the stack between `stack_low` and `stack_high`
-/// (conservatively) and what the runtime keeps aside.
+/// (conservatively) and what the runtime keeps aside. Then frees dead large
+/// blocks and leaves every page of this thread to be swept by its pool.
 unsafe fn collect(stack_low: usize, stack_high: usize) {
     let t0 = std::time::Instant::now();
     // The current page of each pool ends at its bump pointer.
@@ -482,18 +608,19 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     });
     let mut chunks: Vec<(usize, usize)> = CHUNKS.lock().unwrap().iter().map(|c| (c.start, c.used)).collect();
     chunks.sort_unstable();
-    let mut large = LARGE.lock().unwrap().clone();
-    large.sort_unstable();
     let pages_lo = chunks.first().map_or(0, |c| c.0);
     let pages_hi = chunks.iter().map(|c| c.1).max().unwrap_or(0);
-    let chunks_copy = chunks.clone();
     let mut page_map = vec![0u64; (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1];
+    // Marks left by the last collection on pages not swept since go first.
     for &(start, used) in &chunks {
         for p in (start..used).step_by(PAGE_SIZE) {
+            (*(p as *mut Page)).marks = [0; MARK_WORDS];
             let i = (p - pages_lo) / PAGE_SIZE;
             page_map[i / 64] |= 1 << (i % 64);
         }
     }
+    let mut large = std::mem::take(&mut *LARGE.lock().unwrap());
+    large.sort_unstable();
     let large_lo = large.first().map_or(0, |l| l.0);
     let large_hi = large.iter().map(|l| l.1).max().unwrap_or(0);
     let mut m = Marker {
@@ -509,24 +636,42 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     super::runtime::for_each_root(|v| m.mark(v as usize));
     m.trace();
 
-    // Nothing is swept yet: clear the marks for the next collection.
-    let mut pages = 0;
-    for &(start, used) in &chunks_copy {
-        let mut p = start;
-        while p < used {
-            (*(p as *mut Page)).marks = [0; MARK_WORDS];
-            p += PAGE_SIZE;
-            pages += 1;
+    // Large blocks: freed at once.
+    let (mut kept, mut freed_large) = (Vec::with_capacity(m.large.len()), 0);
+    for (&(a, e), &live) in m.large.iter().zip(&m.large_marks) {
+        if live {
+            kept.push((a, e));
+        } else {
+            std::alloc::dealloc(a as *mut u8, std::alloc::Layout::from_size_align(e - a, 8).unwrap());
+            freed_large += 1;
         }
     }
-    LOCAL.with(|l| {
+    LARGE.lock().unwrap().append(&mut kept);
+
+    let pages = LOCAL.with(|l| {
         let l = &mut *l.get();
+        l.pools = [NO_RANGE; POOLS];
+        for q in 0..POOLS {
+            l.unswept[q].clear();
+            l.ready[q].clear();
+        }
+        let mut pages = 0;
+        let chunk_bytes = PAGE_SIZE * PAGES_PER_CHUNK;
+        for &start in &l.own_chunks {
+            let end = if start + chunk_bytes == l.chunk_end { l.next_page } else { start + chunk_bytes };
+            for p in (start..end).step_by(PAGE_SIZE) {
+                let pool = (*(p as *const Page)).pool;
+                if pool != NO_POOL { l.unswept[pool as usize].push(p); }
+                pages += 1;
+            }
+        }
         l.since_gc = 0;
         l.threshold = m.live_bytes;
+        pages
     });
     if config().trace {
-        eprintln!("[gc] {} pages, {} live blocks, {} KB live, {} us",
-            pages, m.live_blocks, m.live_bytes / 1024, t0.elapsed().as_micros());
+        eprintln!("[gc] {} pages, {} live blocks, {} KB live, {} large freed, {} us",
+            pages, m.live_blocks, m.live_bytes / 1024, freed_large, t0.elapsed().as_micros());
     }
 }
 

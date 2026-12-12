@@ -221,8 +221,18 @@ anterior en `orion-vm/target/base/`):
         Same output on P1-P8, and under `ORION_GC_STRESS=1` (20,127
         collections in P1 short). Marks are cleared after each collection
         until the sweep uses them.
-     3. Lazy sweep into per-page free lists; collect when the heap has grown
-        by a factor since the last collection. Free empty pages.
+     3. ~~Sweep~~ (2026-12-12): lazy, a page when its pool needs room. Dead
+        blocks are dropped (list/dict/instance buffers go back to the system)
+        and linked into a free list inside the page, no `free()`; a free block
+        starts with a `FREE` word, so tracing skips it and no block is dropped
+        twice. Pages with no live block serve any pool; dead large strings
+        are freed at once. JIT vs v0.1.12: `mem_*` 104-242 MB -> 20-30 MB
+        (the interpreter: 10 MB) and still faster; P6 88 -> 40 MB; P1-P8 the
+        same or faster except within noise. Same output on P1-P8 (both
+        loads) and, under `ORION_GC_STRESS=1`, on the 64 `.orx` of tests,
+        demo and bench/jit (differences only from randomness, clocks,
+        network, AI answers, and `lista` with 1M items timing out).
+        Pending: give empty pages back to the OS (decommit).
      4. Stress mode (`ORION_GC_STRESS`), differential tests, ASan.
      5. Later: precise roots from Cranelift stack maps; generations.
 
