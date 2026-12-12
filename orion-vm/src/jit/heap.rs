@@ -118,6 +118,8 @@ struct Local {
     ready: [Vec<(usize, usize, usize)>; POOLS],
     /// Pages with no live block, for any pool.
     empty: Vec<usize>,
+    /// Empty pages whose memory went back to the system.
+    released: Vec<usize>,
 }
 
 thread_local! {
@@ -125,6 +127,7 @@ thread_local! {
         pools: [NO_RANGE; POOLS], next_page: 0, chunk_end: 0, chunk: 0,
         since_gc: 0, threshold: 0, own_chunks: Vec::new(),
         unswept: [const { Vec::new() }; POOLS], ready: [const { Vec::new() }; POOLS], empty: Vec::new(),
+        released: Vec::new(),
     }) };
     /// Highest stack address of the running program; 0 = not inside one.
     static STACK_BASE: Cell<usize> = const { Cell::new(0) };
@@ -134,9 +137,15 @@ thread_local! {
 }
 
 /// A chunk of pages; `used` is the end of the pages handed out, past which
-/// the memory holds no header yet.
+/// the memory holds no header yet. Bit `i` of `released`: page `i` went back
+/// to the system and must not be touched.
 #[derive(Clone, Copy)]
-struct Chunk { start: usize, used: usize }
+struct Chunk { start: usize, used: usize, released: u32 }
+
+const _: () = assert!(PAGES_PER_CHUNK <= 32);
+
+/// Empty pages kept ready after a collection; the rest go back to the system.
+const KEEP_EMPTY: usize = 16;
 
 /// Every chunk and large block: the collector looks stack words up here,
 /// and it keeps them reachable for LeakSanitizer.
@@ -245,9 +254,14 @@ fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
             }
         }
     }
-    let page = match l.empty.pop() {
-        Some(page) => page,
-        None => new_page(l),
+    let page = if let Some(page) = l.empty.pop() {
+        page
+    } else if let Some(page) = l.released.pop() {
+        os::reuse(page);
+        set_released(page, false);
+        page
+    } else {
+        new_page(l)
     };
     let first = page + HEADER;
     let end = first + (PAGE_SIZE - HEADER) / size * size;
@@ -280,12 +294,10 @@ fn take(l: &mut Local, pool: usize, size: usize) -> usize {
 fn new_page(l: &mut Local) -> usize {
     if l.next_page == l.chunk_end {
         let bytes = PAGE_SIZE * PAGES_PER_CHUNK;
-        let layout = std::alloc::Layout::from_size_align(bytes, PAGE_SIZE).unwrap();
-        let start = unsafe { std::alloc::alloc(layout) } as usize;
-        if start == 0 { std::alloc::handle_alloc_error(layout) }
+        let start = os::chunk(bytes);
         let mut chunks = CHUNKS.lock().unwrap();
         l.chunk = chunks.len();
-        chunks.push(Chunk { start, used: start });
+        chunks.push(Chunk { start, used: start, released: 0 });
         l.own_chunks.push(start);
         l.next_page = start;
         l.chunk_end = start + bytes;
@@ -300,6 +312,77 @@ fn new_page(l: &mut Local) -> usize {
     }) };
     CHUNKS.lock().unwrap()[l.chunk].used = l.next_page;
     page
+}
+
+/// Records whether `page` went back to the system.
+fn set_released(page: usize, released: bool) {
+    let mut chunks = CHUNKS.lock().unwrap();
+    let c = chunks.iter_mut().find(|c| (c.start..c.start + PAGE_SIZE * PAGES_PER_CHUNK).contains(&page)).unwrap();
+    let bit = 1u32 << ((page - c.start) / PAGE_SIZE);
+    if released { c.released |= bit } else { c.released &= !bit }
+}
+
+/// Memory of the system for chunks, and giving pages back. Windows: chunks
+/// from `VirtualAlloc`, aligned to 64 KiB by the system, pages decommitted.
+/// Elsewhere: chunks from the Rust allocator, so LeakSanitizer still sees
+/// the buffers inside them, and `madvise` drops a page's memory.
+mod os {
+    use super::PAGE_SIZE;
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+    }
+    #[cfg(windows)]
+    const MEM_COMMIT: u32 = 0x1000;
+    #[cfg(windows)]
+    const MEM_RESERVE: u32 = 0x2000;
+    #[cfg(windows)]
+    const MEM_DECOMMIT: u32 = 0x4000;
+    #[cfg(windows)]
+    const PAGE_READWRITE: u32 = 0x04;
+
+    #[cfg(unix)]
+    extern "C" {
+        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    }
+    /// Same value on Linux and macOS.
+    #[cfg(unix)]
+    const MADV_DONTNEED: i32 = 4;
+
+    fn fail(bytes: usize) -> ! {
+        std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(bytes, PAGE_SIZE).unwrap())
+    }
+
+    pub(super) fn chunk(bytes: usize) -> usize {
+        #[cfg(windows)]
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        #[cfg(not(windows))]
+        let p = unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(bytes, PAGE_SIZE).unwrap()) } as usize;
+        if p == 0 || p % PAGE_SIZE != 0 { fail(bytes) }
+        p
+    }
+
+    /// Gives an empty page's memory back; `reuse` before touching it again.
+    pub(super) fn release(page: usize) {
+        #[cfg(windows)]
+        unsafe { VirtualFree(page as *mut u8, PAGE_SIZE, MEM_DECOMMIT) };
+        #[cfg(unix)]
+        unsafe { madvise(page as *mut u8, PAGE_SIZE, MADV_DONTNEED) };
+        #[cfg(not(any(windows, unix)))]
+        let _ = page;
+    }
+
+    pub(super) fn reuse(page: usize) {
+        #[cfg(windows)]
+        if unsafe { VirtualAlloc(page as *mut u8, PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            fail(PAGE_SIZE)
+        }
+        #[cfg(not(windows))]
+        let _ = page;
+    }
 }
 
 /// Frees the unmarked blocks of a marked page into its free list, lowest
@@ -606,14 +689,15 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
             (*page_of(p.end - 1)).top = p.bump;
         }
     });
-    let mut chunks: Vec<(usize, usize)> = CHUNKS.lock().unwrap().iter().map(|c| (c.start, c.used)).collect();
-    chunks.sort_unstable();
-    let pages_lo = chunks.first().map_or(0, |c| c.0);
-    let pages_hi = chunks.iter().map(|c| c.1).max().unwrap_or(0);
+    let mut chunks: Vec<Chunk> = CHUNKS.lock().unwrap().clone();
+    chunks.sort_unstable_by_key(|c| c.start);
+    let pages_lo = chunks.first().map_or(0, |c| c.start);
+    let pages_hi = chunks.iter().map(|c| c.used).max().unwrap_or(0);
     let mut page_map = vec![0u64; (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1];
     // Marks left by the last collection on pages not swept since go first.
-    for &(start, used) in &chunks {
-        for p in (start..used).step_by(PAGE_SIZE) {
+    for c in &chunks {
+        for p in (c.start..c.used).step_by(PAGE_SIZE) {
+            if c.released & (1 << ((p - c.start) / PAGE_SIZE)) != 0 { continue; }
             (*(p as *mut Page)).marks = [0; MARK_WORDS];
             let i = (p - pages_lo) / PAGE_SIZE;
             page_map[i / 64] |= 1 << (i % 64);
@@ -648,7 +732,7 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     }
     LARGE.lock().unwrap().append(&mut kept);
 
-    let pages = LOCAL.with(|l| {
+    let (pages, released) = LOCAL.with(|l| {
         let l = &mut *l.get();
         l.pools = [NO_RANGE; POOLS];
         for q in 0..POOLS {
@@ -657,21 +741,30 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
         }
         let mut pages = 0;
         let chunk_bytes = PAGE_SIZE * PAGES_PER_CHUNK;
-        for &start in &l.own_chunks {
-            let end = if start + chunk_bytes == l.chunk_end { l.next_page } else { start + chunk_bytes };
-            for p in (start..end).step_by(PAGE_SIZE) {
+        for c in chunks.iter().filter(|c| l.own_chunks.contains(&c.start)) {
+            let end = if c.start + chunk_bytes == l.chunk_end { l.next_page } else { c.start + chunk_bytes };
+            for p in (c.start..end).step_by(PAGE_SIZE) {
+                if c.released & (1 << ((p - c.start) / PAGE_SIZE)) != 0 { continue; }
                 let pool = (*(p as *const Page)).pool;
                 if pool != NO_POOL { l.unswept[pool as usize].push(p); }
                 pages += 1;
             }
         }
+        // Pages empty since before this collection: no use for them in a
+        // whole cycle. Past a small reserve, their memory goes back.
+        while l.empty.len() > KEEP_EMPTY {
+            let p = l.empty.pop().unwrap();
+            os::release(p);
+            set_released(p, true);
+            l.released.push(p);
+        }
         l.since_gc = 0;
         l.threshold = m.live_bytes;
-        pages
+        (pages, l.released.len())
     });
     if config().trace {
-        eprintln!("[gc] {} pages, {} live blocks, {} KB live, {} large freed, {} us",
-            pages, m.live_blocks, m.live_bytes / 1024, freed_large, t0.elapsed().as_micros());
+        eprintln!("[gc] {} pages ({} released), {} live blocks, {} KB live, {} large freed, {} us",
+            pages, released, m.live_blocks, m.live_bytes / 1024, freed_large, t0.elapsed().as_micros());
     }
 }
 

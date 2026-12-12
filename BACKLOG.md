@@ -232,7 +232,15 @@ anterior en `orion-vm/target/base/`):
         loads) and, under `ORION_GC_STRESS=1`, on the 64 `.orx` of tests,
         demo and bench/jit (differences only from randomness, clocks,
         network, AI answers, and `lista` with 1M items timing out).
-        Pending: give empty pages back to the OS (decommit).
+        Empty pages go back to the system (2026-12-12): at each collection,
+        the pages empty for a whole cycle past a 16-page reserve are
+        decommitted (`VirtualFree` on Windows, chunks from `VirtualAlloc`;
+        `madvise(MADV_DONTNEED)` elsewhere, chunks still from the Rust
+        allocator so LeakSanitizer sees the buffers inside). `Chunk.released`
+        keeps the collector off them; a page is recommitted when reused. A
+        program that keeps 23 MB live and then only makes temporaries gave
+        334 pages (21 MB) back. Peak memory is unchanged by this; long-running
+        processes (servers) are what gain.
      4. Stress mode (`ORION_GC_STRESS`), differential tests, ASan.
      5. Later: precise roots from Cranelift stack maps; generations.
 
