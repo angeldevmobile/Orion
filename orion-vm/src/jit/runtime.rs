@@ -902,7 +902,6 @@ fn globals() -> &'static Mutex<HashMap<String, i64>> {
 }
 
 /// Values the runtime keeps outside the stack: the collector's other roots.
-#[allow(dead_code)] // the collector is the next step (BACKLOG)
 pub(crate) fn for_each_root(mut f: impl FnMut(i64)) {
     ARG_BUF.with(|b| b.borrow().iter().for_each(|&v| f(v)));
     ORION_ERROR.with(|e| if let Some(v) = *e.borrow() { f(v) });
@@ -954,7 +953,6 @@ pub struct JitTask {
 
 impl JitTask {
     /// The task's result, once it finished without error.
-    #[allow(dead_code)] // traced by the collector, the next step (BACKLOG)
     pub(crate) fn value(&self) -> Option<i64> {
         match &*self.result.lock().ok()? { Some(Ok(v)) => Some(*v), _ => None }
     }

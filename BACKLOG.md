@@ -209,8 +209,18 @@ anterior en `orion-vm/target/base/`):
         less memory (strings 242 -> 182 MB); P1-P8 2-16 % faster and up to
         13 % less memory; AOT P1-P8 the same; loops without allocation
         unchanged (within noise).
-     2. Mark: bitmaps, roots (conservative stack + spilled registers,
-        `runtime::for_each_root`), tracing by page kind.
+     2. ~~Mark~~ (2026-12-12): roots = the stack from `run_main` down plus
+        the spilled callee-saved registers (conservative) and
+        `runtime::for_each_root`; tracing by page kind. A word is a block if
+        its 64 KiB page is set in a page bitmap built per collection, it is
+        below the page's `top` and on a block start (index by a magic
+        multiply, no division); objects go through an 8-entry prefetch
+        queue. 12-17 ns per live block (from 25). Collects when the heap grew
+        by as much as was live (8 MB at least): P1-P8 do 2-4 collections,
+        0-7 % of their time; all still faster than v0.1.12 (noisy machine).
+        Same output on P1-P8, and under `ORION_GC_STRESS=1` (20,127
+        collections in P1 short). Marks are cleared after each collection
+        until the sweep uses them.
      3. Lazy sweep into per-page free lists; collect when the heap has grown
         by a factor since the last collection. Free empty pages.
      4. Stress mode (`ORION_GC_STRESS`), differential tests, ASan.

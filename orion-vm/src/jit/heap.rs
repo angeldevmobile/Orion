@@ -1,19 +1,21 @@
 //! Heap of the JIT/AOT. Objects live in 64 KiB pages that hold blocks of one
 //! kind and one size; each thread fills its own pages, so allocating is a
-//! bump with no lock. Nothing is freed yet: the collector comes next (BACKLOG).
+//! bump with no lock. The collector marks what the program still reaches
+//! (precise on the heap, conservative on the stack); sweeping comes next.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::runtime::{OrionVal, JitDict, JitTask};
-use super::runtime_oop::OrionInstance;
+use super::runtime::{OrionVal, JitDict, JitTask, TAG_STR, TAG_LIST, TAG_DICT, TAG_TASK};
+use super::runtime_oop::{OrionInstance, TAG_INSTANCE};
 
 /// Pages are aligned to their size: a block's page is its address with the
 /// low bits cleared.
 pub(crate) const PAGE_SIZE: usize = 64 << 10;
 /// Pages taken from the system at once (2 MiB); only touched memory counts.
 const PAGES_PER_CHUNK: usize = 32;
+const MARK_WORDS: usize = PAGE_SIZE / 16 / 64;
 
 /// What a page's blocks hold, which tells the collector how to trace them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +39,15 @@ pub(crate) enum Kind {
 pub(crate) struct Page {
     pub(crate) kind: Kind,
     pub(crate) block_size: u32,
+    /// ceil(2^32 / block_size): a block's index is `(offset * magic) >> 32`,
+    /// exact for every block start of the page, with no division.
+    magic: u32,
     pub(crate) first: usize,
     pub(crate) end: usize,
-    /// One bit per block, for marking (64 KiB / 16 B = 4096 blocks at most).
-    pub(crate) marks: [u64; PAGE_SIZE / 16 / 64],
+    /// End of the blocks handed out so far; past it nothing is allocated.
+    top: usize,
+    /// One bit per block (64 KiB / 16 B = 4096 blocks at most).
+    marks: [u64; MARK_WORDS],
 }
 
 /// Blocks start past the header, on a 64-byte line.
@@ -82,14 +89,21 @@ struct Pool { bump: usize, end: usize }
 
 struct Local {
     pools: [Pool; POOLS],
-    /// Unused pages of this thread's last chunk.
+    /// Unused pages of this thread's last chunk, and its entry in `CHUNKS`.
     next_page: usize,
     chunk_end: usize,
+    chunk: usize,
+    /// Bytes of pages and large blocks taken since the last collection.
+    since_gc: usize,
+    /// Live bytes found by the last collection: the next one waits for as
+    /// many new bytes, so the work per byte allocated stays constant.
+    threshold: usize,
 }
 
 thread_local! {
     static LOCAL: UnsafeCell<Local> = const { UnsafeCell::new(Local {
-        pools: [Pool { bump: 0, end: 0 }; POOLS], next_page: 0, chunk_end: 0,
+        pools: [Pool { bump: 0, end: 0 }; POOLS], next_page: 0, chunk_end: 0, chunk: 0,
+        since_gc: 0, threshold: 0,
     }) };
     /// Highest stack address of the running program; 0 = not inside one.
     static STACK_BASE: Cell<usize> = const { Cell::new(0) };
@@ -98,9 +112,14 @@ thread_local! {
     static CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Every chunk and large block, as (start, end): the collector looks up
-/// stack words here, and it keeps them reachable for LeakSanitizer.
-static CHUNKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// A chunk of pages; `used` is the end of the pages handed out, past which
+/// the memory holds no header yet.
+#[derive(Clone, Copy)]
+struct Chunk { start: usize, used: usize }
+
+/// Every chunk and large block: the collector looks stack words up here,
+/// and it keeps them reachable for LeakSanitizer.
+static CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 static LARGE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Set by an allocation past the threshold; the next safepoint collects.
@@ -108,6 +127,22 @@ static GC_FLAG: AtomicBool = AtomicBool::new(false);
 /// Set once a task starts. A task's objects sit in its own thread's pages,
 /// which the main thread does not trace: from then on nothing is collected.
 pub(crate) static TASKS_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Collect after this many new bytes at least; more if more is live.
+const MIN_THRESHOLD: usize = 8 << 20;
+
+struct Config { off: bool, stress: bool, trace: bool }
+
+/// `ORION_GC=0` turns the collector off; `ORION_GC_STRESS=1` collects at every
+/// safepoint, which makes a missing root show up at once; `ORION_GC_TRACE=1`
+/// prints one line per collection.
+fn config() -> &'static Config {
+    static C: OnceLock<Config> = OnceLock::new();
+    C.get_or_init(|| {
+        let on = |k: &str, v: &str| std::env::var(k).as_deref() == Ok(v);
+        Config { off: on("ORION_GC", "0"), stress: on("ORION_GC_STRESS", "1"), trace: on("ORION_GC_TRACE", "1") }
+    })
+}
 
 /// Block size of a fixed-kind pool.
 const fn fixed_size(pool: usize) -> usize {
@@ -120,6 +155,15 @@ const fn fixed_size(pool: usize) -> usize {
     };
     let n = (n + 7) & !7;
     if n < 16 { 16 } else { n }
+}
+
+const fn magic(block_size: usize) -> u32 {
+    ((1u64 << 32) / block_size as u64 + 1) as u32
+}
+
+#[inline(always)]
+fn page_of(addr: usize) -> *mut Page {
+    (addr & !(PAGE_SIZE - 1)) as *mut Page
 }
 
 /// A free block of `pool`, `size` bytes long.
@@ -141,12 +185,18 @@ fn alloc_in(pool: usize, size: usize, kind: Kind) -> usize {
 #[cold]
 #[inline(never)]
 fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
+    let old = l.pools[pool];
+    if old.end != 0 {
+        unsafe { (*page_of(old.end - 1)).top = old.bump };
+    }
     if l.next_page == l.chunk_end {
         let bytes = PAGE_SIZE * PAGES_PER_CHUNK;
         let layout = std::alloc::Layout::from_size_align(bytes, PAGE_SIZE).unwrap();
         let start = unsafe { std::alloc::alloc(layout) } as usize;
         if start == 0 { std::alloc::handle_alloc_error(layout) }
-        CHUNKS.lock().unwrap().push((start, start + bytes));
+        let mut chunks = CHUNKS.lock().unwrap();
+        l.chunk = chunks.len();
+        chunks.push(Chunk { start, used: start });
         l.next_page = start;
         l.chunk_end = start + bytes;
     }
@@ -156,11 +206,24 @@ fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
     let end = first + (PAGE_SIZE - HEADER) / size * size;
     unsafe {
         (page as *mut Page).write(Page {
-            kind, block_size: size as u32, first, end, marks: [0; PAGE_SIZE / 16 / 64],
+            kind, block_size: size as u32, magic: magic(size), first, end, top: first + size,
+            marks: [0; MARK_WORDS],
         });
     }
+    // The header is written before the page counts as used.
+    CHUNKS.lock().unwrap()[l.chunk].used = l.next_page;
     l.pools[pool] = Pool { bump: first + size, end };
+    grew(l, PAGE_SIZE);
     first
+}
+
+/// Counts new heap bytes and asks for a collection past the threshold.
+#[inline]
+fn grew(l: &mut Local, bytes: usize) {
+    l.since_gc += bytes;
+    if l.since_gc >= l.threshold.max(MIN_THRESHOLD) || config().stress {
+        GC_FLAG.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Stores an `OrionVal` on the heap.
@@ -207,6 +270,7 @@ pub(crate) fn alloc_str(s: &[u8]) -> i64 {
         let p = unsafe { std::alloc::alloc(layout) } as usize;
         if p == 0 { std::alloc::handle_alloc_error(layout) }
         LARGE.lock().unwrap().push((p, p + n));
+        LOCAL.with(|l| grew(unsafe { &mut *l.get() }, n));
         p
     } as *mut u8;
     unsafe {
@@ -252,7 +316,218 @@ pub(crate) fn poll() {
 #[cold]
 #[inline(never)]
 fn collect_at_safepoint() {
-    GC_FLAG.store(false, Ordering::Relaxed);
+    // Under stress the flag stays set: every safepoint collects.
+    if !config().stress { GC_FLAG.store(false, Ordering::Relaxed); }
+    let base = STACK_BASE.with(|b| b.get());
+    if config().off || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || base == 0
+        || CALLBACK_DEPTH.with(|d| d.get()) > 0 || TASKS_STARTED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    // Callee-saved registers may hold values of the frames above: spill them
+    // here, inside the scanned range.
+    let regs = std::hint::black_box(spill_registers());
+    let low = &regs as *const _ as usize;
+    unsafe { collect(low, base) };
+    std::hint::black_box(&regs);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn spill_registers() -> [usize; 8] {
+    let mut r = [0usize; 8];
+    unsafe {
+        std::arch::asm!(
+            "mov [{p}], rbx", "mov [{p} + 8], rbp", "mov [{p} + 16], rdi", "mov [{p} + 24], rsi",
+            "mov [{p} + 32], r12", "mov [{p} + 40], r13", "mov [{p} + 48], r14", "mov [{p} + 56], r15",
+            p = in(reg) r.as_mut_ptr(), options(nostack, preserves_flags),
+        );
+    }
+    r
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn spill_registers() -> [usize; 12] {
+    let mut r = [0usize; 12];
+    unsafe {
+        std::arch::asm!(
+            "stp x19, x20, [{p}]", "stp x21, x22, [{p}, #16]", "stp x23, x24, [{p}, #32]",
+            "stp x25, x26, [{p}, #48]", "stp x27, x28, [{p}, #64]", "stp x29, x30, [{p}, #80]",
+            p = in(reg) r.as_mut_ptr(), options(nostack, preserves_flags),
+        );
+    }
+    r
+}
+
+// Unknown architecture: no register spill, so `collect_at_safepoint` never collects.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn spill_registers() -> [usize; 0] {
+    []
+}
+
+/// Marking state of one collection.
+struct Marker {
+    /// One bit per 64 KiB from `pages_lo` to `pages_hi`: set for pages in use.
+    page_map: Vec<u64>,
+    pages_lo: usize,
+    pages_hi: usize,
+    /// Large blocks sorted by address, and their address range.
+    large: Vec<(usize, usize)>,
+    large_marks: Vec<bool>,
+    large_lo: usize,
+    large_hi: usize,
+    work: Vec<usize>,
+    live_blocks: usize,
+    live_bytes: usize,
+}
+
+impl Marker {
+    /// Marks `w` if it is the start of a heap block not marked yet.
+    #[inline]
+    fn mark(&mut self, w: usize) {
+        if w.wrapping_sub(self.pages_lo) < self.pages_hi - self.pages_lo {
+            let i = (w - self.pages_lo) / PAGE_SIZE;
+            if self.page_map[i / 64] & (1 << (i % 64)) != 0 {
+                unsafe { self.mark_in_page(w) };
+            }
+        } else if w.wrapping_sub(self.large_lo) < self.large_hi - self.large_lo {
+            self.mark_large(w);
+        }
+    }
+
+    #[inline]
+    unsafe fn mark_in_page(&mut self, w: usize) {
+        let page = &mut *page_of(w);
+        if w < page.first || w >= page.top { return; }
+        let off = w - page.first;
+        let bs = page.block_size as usize;
+        let b = ((off as u64 * page.magic as u64) >> 32) as usize;
+        if b * bs != off { return; }
+        let (word, bit) = (b / 64, 1u64 << (b % 64));
+        if page.marks[word] & bit != 0 { return; }
+        page.marks[word] |= bit;
+        self.live_blocks += 1;
+        self.live_bytes += bs;
+        if page.kind != Kind::Bytes { self.work.push(w); }
+    }
+
+    fn mark_large(&mut self, w: usize) {
+        if let Ok(i) = self.large.binary_search_by_key(&w, |l| l.0) {
+            if !self.large_marks[i] {
+                self.large_marks[i] = true;
+                self.live_bytes += self.large[i].1 - w;
+            }
+        }
+    }
+
+    /// Marks everything reachable from what is on the work list. Objects go
+    /// through a short queue and are fetched from memory when they enter it,
+    /// so a cache miss overlaps with the work on the ones before.
+    unsafe fn trace(&mut self) {
+        const AHEAD: usize = 8;
+        let mut queue = [0usize; AHEAD];
+        let (mut head, mut len) = (0, 0);
+        loop {
+            while len < AHEAD {
+                let Some(p) = self.work.pop() else { break };
+                prefetch(p);
+                queue[(head + len) % AHEAD] = p;
+                len += 1;
+            }
+            if len == 0 { break; }
+            let p = queue[head];
+            head = (head + 1) % AHEAD;
+            len -= 1;
+            self.scan(p);
+        }
+    }
+
+    unsafe fn scan(&mut self, p: usize) {
+        {
+            match (*page_of(p)).kind {
+                Kind::Val => {
+                    let v = &*(p as *const OrionVal);
+                    if matches!(v.tag, TAG_STR | TAG_LIST | TAG_DICT | TAG_TASK) || v.tag == TAG_INSTANCE {
+                        self.mark(v.data_i as usize);
+                    }
+                }
+                Kind::List => for &e in (*(p as *const Vec<i64>)).iter() { self.mark(e as usize) },
+                Kind::Dict => for &e in (*(p as *const JitDict)).values() { self.mark(e as usize) },
+                Kind::Instance => for (_, e) in &(*(p as *const OrionInstance)).fields { self.mark(*e as usize) },
+                Kind::Task => if let Some(e) = (*(p as *const Arc<JitTask>)).value() { self.mark(e as usize) },
+                Kind::Bytes => {}
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn prefetch(p: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// Marks from the roots: the stack between `stack_low` and `stack_high`
+/// (conservatively) and what the runtime keeps aside.
+unsafe fn collect(stack_low: usize, stack_high: usize) {
+    let t0 = std::time::Instant::now();
+    // The current page of each pool ends at its bump pointer.
+    LOCAL.with(|l| {
+        for p in (*l.get()).pools.iter().filter(|p| p.end != 0) {
+            (*page_of(p.end - 1)).top = p.bump;
+        }
+    });
+    let mut chunks: Vec<(usize, usize)> = CHUNKS.lock().unwrap().iter().map(|c| (c.start, c.used)).collect();
+    chunks.sort_unstable();
+    let mut large = LARGE.lock().unwrap().clone();
+    large.sort_unstable();
+    let pages_lo = chunks.first().map_or(0, |c| c.0);
+    let pages_hi = chunks.iter().map(|c| c.1).max().unwrap_or(0);
+    let chunks_copy = chunks.clone();
+    let mut page_map = vec![0u64; (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1];
+    for &(start, used) in &chunks {
+        for p in (start..used).step_by(PAGE_SIZE) {
+            let i = (p - pages_lo) / PAGE_SIZE;
+            page_map[i / 64] |= 1 << (i % 64);
+        }
+    }
+    let large_lo = large.first().map_or(0, |l| l.0);
+    let large_hi = large.iter().map(|l| l.1).max().unwrap_or(0);
+    let mut m = Marker {
+        page_map, pages_lo, pages_hi, large_marks: vec![false; large.len()], large, large_lo, large_hi,
+        work: Vec::new(), live_blocks: 0, live_bytes: 0,
+    };
+
+    let mut addr = (stack_low + 7) & !7;
+    while addr + 8 <= stack_high {
+        m.mark(std::ptr::read_volatile(addr as *const usize));
+        addr += 8;
+    }
+    super::runtime::for_each_root(|v| m.mark(v as usize));
+    m.trace();
+
+    // Nothing is swept yet: clear the marks for the next collection.
+    let mut pages = 0;
+    for &(start, used) in &chunks_copy {
+        let mut p = start;
+        while p < used {
+            (*(p as *mut Page)).marks = [0; MARK_WORDS];
+            p += PAGE_SIZE;
+            pages += 1;
+        }
+    }
+    LOCAL.with(|l| {
+        let l = &mut *l.get();
+        l.since_gc = 0;
+        l.threshold = m.live_bytes;
+    });
+    if config().trace {
+        eprintln!("[gc] {} pages, {} live blocks, {} KB live, {} us",
+            pages, m.live_blocks, m.live_bytes / 1024, t0.elapsed().as_micros());
+    }
 }
 
 #[cfg(test)]
@@ -269,12 +544,23 @@ mod tests {
     }
 
     #[test]
+    fn magic_gives_the_index_of_every_block() {
+        let fixed = [fixed_size(VAL), fixed_size(LIST), fixed_size(DICT), fixed_size(INSTANCE), fixed_size(TASK)];
+        for bs in CLASSES.iter().copied().chain(fixed) {
+            let m = magic(bs) as u64;
+            for k in 0..=(PAGE_SIZE / bs) {
+                assert_eq!(((k * bs) as u64 * m) >> 32, k as u64, "block {k} of {bs} bytes");
+            }
+        }
+    }
+
+    #[test]
     fn blocks_stay_inside_their_page() {
         let mut last = 0;
         for i in 0..20_000 {
             let s = "x".repeat(i % 300);
             let p = alloc_str(s.as_bytes()) as usize;
-            let page = unsafe { &*((p & !(PAGE_SIZE - 1)) as *const Page) };
+            let page = unsafe { &*page_of(p) };
             assert_eq!(page.kind, Kind::Bytes);
             assert!(p >= page.first && p + s.len() < page.end);
             assert!((p - page.first) % page.block_size as usize == 0);
