@@ -186,10 +186,35 @@ anterior en `orion-vm/target/base/`):
      the callee-saved registers (scanned conservatively), the globals table
      (`rt_store_global`), `ARG_BUF`, the pending error and values held by
      the bridge. Collection pauses while task threads are alive.
-   - Phases, each measured against `target/base/orion.exe`: (a) one
-     registering allocator for the ~50 `Box::into_raw` sites, no freeing;
-     (b) mark and sweep; (c) a stress mode that collects on every
-     allocation, the differential tests and ASan; (d) measure.
+   - First prototype (commit 2a55fe8): a registry of every allocation plus
+     a per-collection address index. Memory fell to 21-26 MB, but the JIT was
+     15-77 % slower and P1/P5 used *more* memory: the side tables grow with
+     the live heap, and each dead object went back through `free()`.
+   - **Redesign (2026-12-12): Orion's own allocator** (`jit/heap.rs`).
+     64 KiB pages aligned to their size, each holding blocks of one kind
+     (`OrionVal`, list `Vec`, dict, instance, task, string bytes) and one
+     size; strings use 31 classes up to 4 KiB, longer ones get their own
+     block. Each thread bumps through its own pages, with no lock. A block's
+     page is its address with the low bits cleared, so the collector needs no
+     index; each page header has a mark bitmap.
+   - Safepoints: `heap::poll()` at the entry of the ~30 runtime functions
+     compiled code calls that may allocate (arithmetic slow paths,
+     `rt_make_str`, `rt_get_index`, `rt_call_builtin`...). Compiled code has
+     no check of its own: one on each loop back edge cost 4-10 % in tight
+     loops, because it changed the loop's register allocation. `poll()` must
+     not be called once a runtime function holds values in its own buffers.
+   - Steps, each measured against `target/base/orion.exe`:
+     1. ~~Allocator alone, no freeing~~ (2026-12-12). Same output on P1-P8
+        (both loads). JIT vs v0.1.12: `mem_*` 11-36 % faster and 7-25 %
+        less memory (strings 242 -> 182 MB); P1-P8 2-16 % faster and up to
+        13 % less memory; AOT P1-P8 the same; loops without allocation
+        unchanged (within noise).
+     2. Mark: bitmaps, roots (conservative stack + spilled registers,
+        `runtime::for_each_root`), tracing by page kind.
+     3. Lazy sweep into per-page free lists; collect when the heap has grown
+        by a factor since the last collection. Free empty pages.
+     4. Stress mode (`ORION_GC_STRESS`), differential tests, ASan.
+     5. Later: precise roots from Cranelift stack maps; generations.
 
 Afecta a `jit/compiler.rs`, `jit/runtime.rs`, `jit/runtime_oop.rs`,
 `jit/bridge.rs` y al backend AOT (`--build`), que comparte el generador.

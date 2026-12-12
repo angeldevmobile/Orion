@@ -15,8 +15,8 @@ pub const TAG_INT:   u8 = 1;
 pub const TAG_FLOAT: u8 = 2;
 pub const TAG_BOOL:  u8 = 3;
 pub const TAG_STR:   u8 = 4;
-pub const TAG_LIST:    u8 = 5;  // data_i = Box::into_raw(Box<Vec<i64>>)
-pub const TAG_DICT:    u8 = 6;  // data_i = Box::into_raw(Box<JitDict>)
+pub const TAG_LIST:    u8 = 5;  // data_i = Vec<i64> in the heap (heap.rs)
+pub const TAG_DICT:    u8 = 6;  // data_i = JitDict in the heap (heap.rs)
 // TAG_INSTANCE = 7 definido en runtime_oop
 pub const TAG_CLOSURE: u8 = 9;  // data_i = fn_ptr (i64) de la función capturada
 pub const TAG_TASK:    u8 = 10; // data_i = Box<Arc<JitTask>>
@@ -58,10 +58,7 @@ pub(crate) type JitDict = HashMap<String, i64>;
 pub const SHARED_OFFSET: i32 = 1;
 
 pub(crate) fn alloc_dict(map: JitDict) -> i64 {
-    let size = map.capacity() * 48 + 64;
-    let raw = Box::into_raw(Box::new(map)) as i64;
-    super::heap::record(raw, super::heap::Kind::Dict, size);
-    alloc_val(TAG_DICT, raw, 0.0)
+    alloc_val(TAG_DICT, super::heap::box_dict(map), 0.0)
 }
 
 pub(crate) unsafe fn dict_ref<'a>(data_i: i64) -> &'a JitDict {
@@ -103,9 +100,7 @@ pub(crate) fn alloc_val(tag: u8, data_i: i64, data_f: f64) -> i64 {
         TAG_NULL  => VAL_NULL,
         TAG_BOOL  => if data_i != 0 { VAL_TRUE } else { VAL_FALSE },
         _ => {
-            let raw = Box::into_raw(Box::new(OrionVal { tag, _pad: [0; 7], data_i, data_f })) as i64;
-            super::heap::record(raw, super::heap::Kind::Val, std::mem::size_of::<OrionVal>());
-            raw
+            super::heap::box_val(OrionVal { tag, _pad: [0; 7], data_i, data_f })
         }
     }
 }
@@ -144,16 +139,7 @@ pub(crate) unsafe fn cstr_to_str(ptr: i64) -> &'static str {
 }
 
 pub(crate) fn string_to_cptr(s: String) -> i64 {
-    let mut bytes = s.into_bytes();
-    // Exactly one more byte: a plain push doubles a full buffer, and a 100 MB
-    // string held 200 MB (JIT strings are never freed).
-    bytes.reserve_exact(1);
-    bytes.push(0);
-    let boxed = bytes.into_boxed_slice();
-    let len = boxed.len();
-    let raw = Box::into_raw(boxed) as *mut u8 as i64;
-    super::heap::record(raw, super::heap::Kind::Bytes(len), len);
-    raw
+    super::heap::alloc_str(s.as_bytes())
 }
 
 pub(crate) fn alloc_decimal(d: rust_decimal::Decimal) -> i64 {
@@ -173,6 +159,7 @@ pub(crate) fn decimal_of(v: &OrionVal) -> rust_decimal::Decimal {
 /// Decimal literal: the two halves of `Decimal::serialize`.
 #[no_mangle]
 pub extern "C" fn rt_make_decimal(lo: i64, hi: i64) -> i64 {
+    super::heap::poll();
     alloc_val(TAG_DECIMAL, lo, f64::from_bits(hi as u64))
 }
 
@@ -239,12 +226,14 @@ pub extern "C" fn rt_make_null() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_make_int(v: i64) -> i64 {
+    super::heap::poll();
     alloc_val(TAG_INT, v, 0.0)
 }
 
 /// `ptr` apunta a una cadena C (UTF-8, terminada en '\0') ya en el heap.
 #[no_mangle]
 pub extern "C" fn rt_make_str(ptr: i64) -> i64 {
+    super::heap::poll();
     alloc_val(TAG_STR, ptr, 0.0)
 }
 
@@ -269,6 +258,7 @@ pub extern "C" fn rt_is_truthy(val: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_add(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -302,6 +292,7 @@ pub extern "C" fn rt_add(a: i64, b: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_sub(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -321,6 +312,7 @@ pub extern "C" fn rt_sub(a: i64, b: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_mul(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -341,6 +333,7 @@ pub extern "C" fn rt_mul(a: i64, b: i64) -> i64 {
 /// int / int → float (igual que la VM — división real, no entera).
 #[no_mangle]
 pub extern "C" fn rt_div(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -360,6 +353,7 @@ pub extern "C" fn rt_div(a: i64, b: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_mod(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -380,6 +374,7 @@ pub extern "C" fn rt_mod(a: i64, b: i64) -> i64 {
 /// Bitwise operators: the VM's own `bit_op`, so both engines agree on
 /// results and errors (ints only, no negative shifts).
 unsafe fn bit_op(a: i64, b: i64, op: &str) -> i64 {
+    super::heap::poll();
     use crate::jit::bridge::{orion_to_value, value_to_orion};
     match crate::vm::bit_op(orion_to_value(a), orion_to_value(b), op) {
         Ok(v) => value_to_orion(&v),
@@ -394,6 +389,7 @@ unsafe fn bit_op(a: i64, b: i64, op: &str) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_pow(a: i64, b: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         let bv = decode_val(b);
@@ -420,6 +416,7 @@ pub extern "C" fn rt_pow(a: i64, b: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_neg(a: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let av = decode_val(a);
         match av.tag {
@@ -597,6 +594,7 @@ pub extern "C" fn rt_push_arg(val: i64) {
 /// Construye una Lista con los N primeros elementos del buffer.
 #[no_mangle]
 pub extern "C" fn rt_make_list_n(n: i64) -> i64 {
+    super::heap::poll();
     ARG_BUF.with(|b| {
         let mut buf = b.borrow_mut();
         let n = n as usize;
@@ -609,6 +607,7 @@ pub extern "C" fn rt_make_list_n(n: i64) -> i64 {
 /// Construye un Diccionario con N pares del buffer.
 #[no_mangle]
 pub extern "C" fn rt_make_dict_n(n: i64) -> i64 {
+    super::heap::poll();
     ARG_BUF.with(|b| {
         let mut buf = b.borrow_mut();
         let n = n as usize;
@@ -625,6 +624,7 @@ pub extern "C" fn rt_make_dict_n(n: i64) -> i64 {
 /// `obj[idx]` — soporta List[Int], Dict[Str], Str[Int].
 #[no_mangle]
 pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let ov = decode_val(obj);
         let iv = decode_val(idx);
@@ -662,6 +662,7 @@ pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
 /// `obj[idx] = val` — retorna el objeto modificado (semántica por valor, igual que el intérprete).
 #[no_mangle]
 pub extern "C" fn rt_set_index(obj: i64, idx: i64, val: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let ov = decode_val(obj);
         let iv = decode_val(idx);
@@ -691,6 +692,7 @@ pub extern "C" fn rt_set_index(obj: i64, idx: i64, val: i64) -> i64 {
 /// `d[k] = v` stored back into `d`: in place unless the dict is shared.
 #[no_mangle]
 pub extern "C" fn rt_set_index_var(obj: i64, idx: i64, val: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let ov = decode_val(obj);
         if ov.tag != TAG_DICT || is_shared(obj) { return rt_set_index(obj, idx, val); }
@@ -731,6 +733,7 @@ pub extern "C" fn rt_not(a: i64) -> i64 {
 /// `cast_ptr`: puntero C-string con "int"/"float"/"bool", o 0 para string puro.
 #[no_mangle]
 pub extern "C" fn rt_read_input(prompt: i64, cast_ptr: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let prompt_str = val_to_display(&decode_val(prompt));
         print!("{} ", prompt_str);
@@ -749,6 +752,7 @@ pub extern "C" fn rt_read_input(prompt: i64, cast_ptr: i64) -> i64 {
 /// Igual que `rt_read_input` pero valida la entrada contra una lista de opciones.
 #[no_mangle]
 pub extern "C" fn rt_read_input_choices(prompt: i64, choices: i64, cast_ptr: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let choices_val = decode_val(choices);
         let choice_strings: Vec<String> = if choices_val.tag == TAG_LIST {
@@ -780,6 +784,7 @@ pub extern "C" fn rt_read_input_choices(prompt: i64, choices: i64, cast_ptr: i64
 /// Lee un archivo y devuelve su contenido según `fmt_ptr` ("text", "lines", o cualquier otro = text).
 #[no_mangle]
 pub extern "C" fn rt_read_file(path: i64, fmt_ptr: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let path_str = val_to_display(&decode_val(path));
         let content = match std::fs::read_to_string(&path_str) {
@@ -827,6 +832,7 @@ pub extern "C" fn rt_write_file(path: i64, data: i64, mode_ptr: i64) {
 /// Lee una variable de entorno y aplica cast opcional.
 #[no_mangle]
 pub extern "C" fn rt_read_env(key: i64, cast_ptr: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let key_str = val_to_display(&decode_val(key));
         let raw = std::env::var(&key_str).unwrap_or_default();
@@ -846,6 +852,7 @@ pub(crate) fn native_module_val(name: &str) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_use_module(path_ptr: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let path_str = cstr_to_str(path_ptr);
         let base_name = std::path::Path::new(path_str)
@@ -895,6 +902,7 @@ fn globals() -> &'static Mutex<HashMap<String, i64>> {
 }
 
 /// Values the runtime keeps outside the stack: the collector's other roots.
+#[allow(dead_code)] // the collector is the next step (BACKLOG)
 pub(crate) fn for_each_root(mut f: impl FnMut(i64)) {
     ARG_BUF.with(|b| b.borrow().iter().for_each(|&v| f(v)));
     ORION_ERROR.with(|e| if let Some(v) = *e.borrow() { f(v) });
@@ -946,6 +954,7 @@ pub struct JitTask {
 
 impl JitTask {
     /// The task's result, once it finished without error.
+    #[allow(dead_code)] // traced by the collector, the next step (BACKLOG)
     pub(crate) fn value(&self) -> Option<i64> {
         match &*self.result.lock().ok()? { Some(Ok(v)) => Some(*v), _ => None }
     }
@@ -966,9 +975,7 @@ impl JitTask {
 
 /// Boxea un Arc de tarea en un OrionVal TAG_TASK.
 fn alloc_task(task: Arc<JitTask>) -> i64 {
-    let raw = Box::into_raw(Box::new(task)) as i64;
-    super::heap::record(raw, super::heap::Kind::Task, 8);
-    alloc_val(TAG_TASK, raw, 0.0)
+    alloc_val(TAG_TASK, super::heap::box_task(task), 0.0)
 }
 
 /// Invoca una función JIT con arity 0-8 de forma dinámica.
@@ -1005,6 +1012,7 @@ unsafe fn call_fn_n_raw(fn_ptr: i64, args: &[i64]) -> i64 {
 /// Crea un valor Closure que apunta al fn_ptr de la función capturada.
 #[no_mangle]
 pub extern "C" fn rt_make_closure(fn_name_ptr: i64) -> i64 {
+    super::heap::poll();
     let fn_name = unsafe { cstr_to_str(fn_name_ptr).to_string() };
     let fn_ptr = jit_fn_table().lock().unwrap().get(&fn_name).copied().unwrap_or(0);
     alloc_val(TAG_CLOSURE, fn_ptr, 0.0)
@@ -1015,6 +1023,7 @@ pub extern "C" fn rt_make_closure(fn_name_ptr: i64) -> i64 {
 /// Lanza la función JIT identificada por `fn_name_ptr` en un hilo nuevo.
 #[no_mangle]
 pub extern "C" fn rt_call_async(fn_name_ptr: i64, n_args: i64) -> i64 {
+    super::heap::poll();
     lanzar(fn_name_ptr, n_args, false)
 }
 
@@ -1065,6 +1074,7 @@ fn lanzar(fn_name_ptr: i64, n_args: i64, suelta: bool) -> i64 {
 /// Bloquea hasta que la tarea (TAG_TASK) complete y devuelve su resultado.
 #[no_mangle]
 pub extern "C" fn rt_await(task: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let v = decode_val(task);
         if v.tag == TAG_TASK {
@@ -1095,28 +1105,11 @@ pub(crate) fn apply_cast(raw: String, cast: &str) -> i64 {
 mod tests {
     use super::*;
 
-    /// Libera lo que `alloc_val` dejó en el heap. El runtime todavía no libera
-    /// nada (fase 4) y LeakSanitizer, en CI, lo cuenta como fuga del test.
-    unsafe fn liberar(v: i64) {
-        let u = v as u64;
-        if u >= DOUBLE_OFFSET as u64 || matches!(v, VAL_NULL | VAL_FALSE | VAL_TRUE) {
-            return;
-        }
-        let b = Box::from_raw(v as *mut OrionVal);
-        if b.tag == TAG_STR {
-            let len = cstr_to_str(b.data_i).len() + 1;
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.data_i as *mut u8, len)));
-        }
-    }
-
-    /// Codifica, decodifica y libera: devuelve lo decodificado.
+    /// Codifica y decodifica: devuelve lo decodificado.
     fn ida_y_vuelta(tag: u8, i: i64, f: f64) -> OrionVal {
         let v = alloc_val(tag, i, f);
         assert_ne!(v, 0, "el 0 está reservado para el error pendiente");
-        let d = unsafe { decode_val(v) };
-        // El string se lee antes de liberar: después su texto ya no existe.
-        unsafe { liberar(v) };
-        d
+        unsafe { decode_val(v) }
     }
 
     #[test]
@@ -1129,7 +1122,6 @@ mod tests {
         assert_eq!(alloc_val(TAG_INT, INT48_MAX, 0.0) & INT_TAG, INT_TAG);
         let grande = alloc_val(TAG_INT, INT48_MAX + 1, 0.0);
         assert!((grande as u64) < DOUBLE_OFFSET as u64);
-        unsafe { liberar(grande) };
     }
 
     #[test]
@@ -1158,6 +1150,5 @@ mod tests {
         let d = unsafe { decode_val(v) };
         assert_eq!(d.tag, TAG_STR);
         assert_eq!(unsafe { cstr_to_str(d.data_i) }, "hola");
-        unsafe { liberar(v) };
     }
 }

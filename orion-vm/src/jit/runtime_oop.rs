@@ -49,9 +49,7 @@ unsafe fn get_inst_mut(val_ptr: i64) -> &'static mut OrionInstance {
 }
 
 fn alloc_instance(inst: OrionInstance) -> i64 {
-    let raw = Box::into_raw(Box::new(inst)) as i64;
-    super::heap::record(raw, super::heap::Kind::Instance, std::mem::size_of::<OrionInstance>());
-    alloc_val(TAG_INSTANCE, raw, 0.0)
+    alloc_val(TAG_INSTANCE, super::heap::box_instance(inst), 0.0)
 }
 
 /// Llama un act compilado (fn ptr) con 0-8 argumentos desde un slice.
@@ -150,6 +148,7 @@ pub extern "C" fn rt_create_instance(shape_name_ptr: i64) -> i64 {
 /// Crea la instancia y la inicializa con los N args del ARG_BUF: vía on_create
 #[no_mangle]
 pub extern "C" fn rt_create_instance_and_init(shape_name_ptr: i64, n_args: i64) -> i64 {
+    super::heap::poll();
     let inst_ptr = rt_create_instance(shape_name_ptr);
     unsafe {
         let shape_name = cstr_to_str(shape_name_ptr).to_string();
@@ -221,6 +220,7 @@ pub extern "C" fn rt_get_attr(obj: i64, name_ptr: i64) -> i64 {
 /// `obj.attr = val` — muta la instancia en-lugar. Retorna el puntero al objeto (mismo).
 #[no_mangle]
 pub extern "C" fn rt_set_attr(obj: i64, name_ptr: i64, val: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let oval = decode_val(obj);
         let name = cstr_to_str(name_ptr);
@@ -248,6 +248,7 @@ pub extern "C" fn rt_set_attr(obj: i64, name_ptr: i64, val: i64) -> i64 {
 /// `d.k = v` stored back into `d`: in place unless the dict is shared.
 #[no_mangle]
 pub extern "C" fn rt_set_attr_var(obj: i64, name_ptr: i64, val: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let oval = decode_val(obj);
         if oval.tag != TAG_DICT || is_shared(obj) { return rt_set_attr(obj, name_ptr, val); }
@@ -318,6 +319,7 @@ pub extern "C" fn rt_set_self_field(name_ptr: i64, val: i64) {
 /// Los N args ya están en ARG_BUF (empujados por el compilador con rt_push_arg).
 #[no_mangle]
 pub extern "C" fn rt_call_method(obj: i64, name_ptr: i64, n_args: i64) -> i64 {
+    super::heap::poll();
     unsafe {
         let n = n_args as usize;
         let args: Vec<i64> = ARG_BUF.with(|b| {

@@ -376,6 +376,7 @@ pub fn call_math(fname: &str, args: &[i64]) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
+    super::heap::poll();
     let name = unsafe { cstr_to_str(name_ptr) };
     let argc = argc as usize;
     let arg_ptrs = super::runtime::drain_arg_buf(argc);
