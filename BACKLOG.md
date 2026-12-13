@@ -241,7 +241,15 @@ anterior en `orion-vm/target/base/`):
         program that keeps 23 MB live and then only makes temporaries gave
         334 pages (21 MB) back. Peak memory is unchanged by this; long-running
         processes (servers) are what gain.
-     4. Stress mode (`ORION_GC_STRESS`), differential tests, ASan.
+     4. ~~CI~~ (2026-12-12): CI runs on develop; PR #12 green on Linux and
+        ASan. Review fixes: a large string between chunks was freed while
+        live; container buffers count toward collection; the page bitmap
+        falls back to a chunk search past 512 KiB; leftover unswept pages
+        are swept at each collection; tasks block collection only while
+        running (and publish their pages' `top` when done); acts no longer
+        block it. `tests/jit_gc.rs` runs each case in the interpreter, the
+        JIT and the JIT under `ORION_GC_STRESS=1`.
+        Known: list growth by `push` after boxing is not counted.
      5. Later: precise roots from Cranelift stack maps; generations.
 
 Afecta a `jit/compiler.rs`, `jit/runtime.rs`, `jit/runtime_oop.rs`,

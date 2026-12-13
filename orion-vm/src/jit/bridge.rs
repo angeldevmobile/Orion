@@ -379,7 +379,21 @@ pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
     super::heap::poll();
     let name = unsafe { cstr_to_str(name_ptr) };
     let argc = argc as usize;
-    let arg_ptrs = super::runtime::drain_arg_buf(argc);
+    // Up to 8 arguments are copied to the stack: a Vec per call cost one
+    // malloc and free, more than `push` itself.
+    let mut small = [0i64; 8];
+    let big: Vec<i64>;
+    let arg_ptrs: &[i64] = if argc <= small.len() {
+        super::runtime::ARG_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            small[..argc].copy_from_slice(&b[..argc]);
+            b.drain(..argc);
+        });
+        &small[..argc]
+    } else {
+        big = super::runtime::drain_arg_buf(argc);
+        &big
+    };
     if name == "assert_eq" || name == "assert_ne" { return assert_jit(name, &arg_ptrs); }
     if let Some(r) = builtin_directo(name, &arg_ptrs) { return r; }
     let name = name.to_string();

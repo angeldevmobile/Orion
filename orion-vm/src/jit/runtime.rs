@@ -624,7 +624,8 @@ pub extern "C" fn rt_make_dict_n(n: i64) -> i64 {
 /// `obj[idx]` — soporta List[Int], Dict[Str], Str[Int].
 #[no_mangle]
 pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
-    super::heap::poll();
+    // Reading a list or dict allocates nothing: only the string branch polls,
+    // which keeps the check out of `xs[i]` loops.
     unsafe {
         let ov = decode_val(obj);
         let iv = decode_val(idx);
@@ -646,6 +647,7 @@ pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
                 }
             }
             TAG_STR => {
+                super::heap::poll();
                 let s = cstr_to_str(ov.data_i);
                 let i = iv.data_i;
                 let i_usize = if i < 0 { (s.len() as i64 + i) as usize } else { i as usize };
@@ -1048,12 +1050,14 @@ fn lanzar(fn_name_ptr: i64, n_args: i64, suelta: bool) -> i64 {
         buf.drain(..n).collect()
     });
 
-    super::heap::TASKS_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let task = Arc::new(JitTask { result: Mutex::new(None), done: Condvar::new() });
     let task_worker = Arc::clone(&task);
+    // Counted from here, before the worker sees `args`, until it is done.
+    let running = super::heap::TaskRunning::start();
 
     // Pool de hilos compartido (reutiliza workers) en vez de un hilo por spawn.
     crate::task_pool::submit(move || {
+        let _running = running;
         let result = unsafe { call_fn_n(fn_ptr, &args) };
         task_worker.complete(if result == 0 {
             let e = unsafe { val_to_display(&decode_val(rt_take_error())) };

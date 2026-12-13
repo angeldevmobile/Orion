@@ -5,7 +5,7 @@
 //! its pool needs room, its dead blocks going to a free list in the page.
 
 use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::runtime::{OrionVal, JitDict, JitTask, TAG_STR, TAG_LIST, TAG_DICT, TAG_TASK};
@@ -154,9 +154,39 @@ static LARGE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Set by an allocation past the threshold; the next safepoint collects.
 static GC_FLAG: AtomicBool = AtomicBool::new(false);
-/// Set once a task starts. A task's objects sit in its own thread's pages,
-/// which the main thread does not trace: from then on nothing is collected.
-pub(crate) static TASKS_STARTED: AtomicBool = AtomicBool::new(false);
+/// Tasks running on other threads. While any runs nothing is collected: it
+/// may hold the main thread's objects where the collector cannot see them.
+/// Its own objects stay in its thread's pages, which are traced but never
+/// swept by the main thread.
+static RUNNING_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a task as running until dropped, even if the task panics.
+pub(crate) struct TaskRunning(());
+
+impl TaskRunning {
+    pub(crate) fn start() -> Self {
+        RUNNING_TASKS.fetch_add(1, Ordering::SeqCst);
+        TaskRunning(())
+    }
+}
+
+impl Drop for TaskRunning {
+    fn drop(&mut self) {
+        // Runs on the task's thread: its last objects must be visible to the
+        // main thread's collector before the task stops counting.
+        sync_tops();
+        RUNNING_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The page each pool of this thread is filling ends at its bump pointer.
+fn sync_tops() {
+    LOCAL.with(|l| unsafe {
+        for p in (*l.get()).pools.iter().filter(|p| p.end != 0) {
+            (*page_of(p.end - 1)).top = p.bump;
+        }
+    });
+}
 
 /// Collect after this many new bytes at least; more if more is live.
 const MIN_THRESHOLD: usize = 8 << 20;
@@ -442,21 +472,38 @@ pub(crate) fn box_val(v: OrionVal) -> i64 {
 
 /// Stores a list's items on the heap; returns the raw pointer.
 pub(crate) fn box_list(items: Vec<i64>) -> i64 {
+    buffers_grew(list_bytes(&items));
     let p = alloc_in(LIST, fixed_size(LIST), Kind::List) as *mut Vec<i64>;
     unsafe { p.write(items) };
     p as i64
 }
 
 pub(crate) fn box_dict(map: JitDict) -> i64 {
+    buffers_grew(dict_bytes(&map));
     let p = alloc_in(DICT, fixed_size(DICT), Kind::Dict) as *mut JitDict;
     unsafe { p.write(map) };
     p as i64
 }
 
 pub(crate) fn box_instance(inst: OrionInstance) -> i64 {
+    buffers_grew(instance_bytes(&inst));
     let p = alloc_in(INSTANCE, fixed_size(INSTANCE), Kind::Instance) as *mut OrionInstance;
     unsafe { p.write(inst) };
     p as i64
+}
+
+// What a container keeps in the system allocator, outside its block. It
+// counts toward the next collection and toward what is live, or a program
+// of large lists would collect too seldom. Growth after boxing is not seen.
+fn list_bytes(v: &Vec<i64>) -> usize { v.capacity() * 8 }
+fn dict_bytes(d: &JitDict) -> usize { d.capacity() * 56 }
+fn instance_bytes(i: &OrionInstance) -> usize { i.fields.capacity() * 32 }
+
+#[inline]
+fn buffers_grew(bytes: usize) {
+    if bytes != 0 {
+        LOCAL.with(|l| grew(unsafe { &mut *l.get() }, bytes));
+    }
 }
 
 pub(crate) fn box_task(task: Arc<JitTask>) -> i64 {
@@ -502,7 +549,9 @@ pub extern "C" fn rt_run_main(f: i64) {
     run_main(f);
 }
 
-/// Wraps runtime code that calls compiled code back.
+/// Wraps runtime code that calls compiled code back while it holds values
+/// only in its own buffers (e.g. results collected so far): no collection
+/// until it returns. Not needed when it only keeps values on the stack.
 pub(crate) fn with_callback<R>(f: impl FnOnce() -> R) -> R {
     CALLBACK_DEPTH.with(|d| d.set(d.get() + 1));
     let r = f();
@@ -526,7 +575,7 @@ fn collect_at_safepoint() {
     if !config().stress { GC_FLAG.store(false, Ordering::Relaxed); }
     let base = STACK_BASE.with(|b| b.get());
     if config().off || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || base == 0
-        || CALLBACK_DEPTH.with(|d| d.get()) > 0 || TASKS_STARTED.load(Ordering::Relaxed)
+        || CALLBACK_DEPTH.with(|d| d.get()) > 0 || RUNNING_TASKS.load(Ordering::SeqCst) > 0
     {
         return;
     }
@@ -575,7 +624,9 @@ fn spill_registers() -> [usize; 0] {
 /// Marking state of one collection.
 struct Marker {
     /// One bit per 64 KiB from `pages_lo` to `pages_hi`: set for pages in use.
+    /// Empty when the chunks lie too far apart; `chunks` is searched then.
     page_map: Vec<u64>,
+    chunks: Vec<Chunk>,
     pages_lo: usize,
     pages_hi: usize,
     /// Large blocks sorted by address, and their address range.
@@ -592,14 +643,25 @@ impl Marker {
     /// Marks `w` if it is the start of a heap block not marked yet.
     #[inline]
     fn mark(&mut self, w: usize) {
-        if w.wrapping_sub(self.pages_lo) < self.pages_hi - self.pages_lo {
-            let i = (w - self.pages_lo) / PAGE_SIZE;
-            if self.page_map[i / 64] & (1 << (i % 64)) != 0 {
-                unsafe { self.mark_in_page(w) };
-            }
+        if w.wrapping_sub(self.pages_lo) < self.pages_hi - self.pages_lo && self.in_page(w) {
+            unsafe { self.mark_in_page(w) };
         } else if w.wrapping_sub(self.large_lo) < self.large_hi - self.large_lo {
+            // Also between chunks: a large block may lie there.
             self.mark_large(w);
         }
+    }
+
+    /// Whether `w` lies in a page in use.
+    #[inline]
+    fn in_page(&self, w: usize) -> bool {
+        if !self.page_map.is_empty() {
+            let i = (w - self.pages_lo) / PAGE_SIZE;
+            return self.page_map[i / 64] & (1 << (i % 64)) != 0;
+        }
+        let i = self.chunks.partition_point(|c| c.start <= w);
+        if i == 0 { return false; }
+        let c = &self.chunks[i - 1];
+        w < c.used && c.released & (1 << ((w - c.start) / PAGE_SIZE)) == 0
     }
 
     #[inline]
@@ -660,9 +722,21 @@ impl Marker {
                         self.mark(v.data_i as usize);
                     }
                 }
-                Kind::List => for &e in (*(p as *const Vec<i64>)).iter() { self.mark(e as usize) },
-                Kind::Dict => for &e in (*(p as *const JitDict)).values() { self.mark(e as usize) },
-                Kind::Instance => for (_, e) in &(*(p as *const OrionInstance)).fields { self.mark(*e as usize) },
+                Kind::List => {
+                    let v = &*(p as *const Vec<i64>);
+                    self.live_bytes += list_bytes(v);
+                    for &e in v.iter() { self.mark(e as usize) }
+                }
+                Kind::Dict => {
+                    let d = &*(p as *const JitDict);
+                    self.live_bytes += dict_bytes(d);
+                    for &e in d.values() { self.mark(e as usize) }
+                }
+                Kind::Instance => {
+                    let i = &*(p as *const OrionInstance);
+                    self.live_bytes += instance_bytes(i);
+                    for (_, e) in &i.fields { self.mark(*e as usize) }
+                }
                 Kind::Task => if let Some(e) = (*(p as *const Arc<JitTask>)).value() { self.mark(e as usize) },
                 Kind::Bytes => {}
             }
@@ -683,24 +757,35 @@ fn prefetch(p: usize) {
 /// blocks and leaves every page of this thread to be swept by its pool.
 unsafe fn collect(stack_low: usize, stack_high: usize) {
     let t0 = std::time::Instant::now();
-    // The current page of each pool ends at its bump pointer.
-    LOCAL.with(|l| {
-        for p in (*l.get()).pools.iter().filter(|p| p.end != 0) {
-            (*page_of(p.end - 1)).top = p.bump;
-        }
-    });
+    sync_tops();
     let mut chunks: Vec<Chunk> = CHUNKS.lock().unwrap().clone();
     chunks.sort_unstable_by_key(|c| c.start);
     let pages_lo = chunks.first().map_or(0, |c| c.start);
     let pages_hi = chunks.iter().map(|c| c.used).max().unwrap_or(0);
-    let mut page_map = vec![0u64; (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1];
-    // Marks left by the last collection on pages not swept since go first.
+    // A bitmap over the chunks' span, up to 512 KiB (32 GiB of addresses).
+    let words = (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1;
+    let mut page_map = if words <= 1 << 16 { vec![0u64; words] } else { Vec::new() };
+    // Pages the last collection marked and no pool swept since: sweep them
+    // now, or a pool no longer used would keep its dead objects forever.
+    LOCAL.with(|l| {
+        let l = &mut *l.get();
+        for q in 0..POOLS {
+            while let Some(page) = l.unswept[q].pop() {
+                match sweep(page) {
+                    Some((free, n)) => l.ready[q].push((page, free, n)),
+                    None => l.empty.push(page),
+                }
+            }
+        }
+    });
     for c in &chunks {
         for p in (c.start..c.used).step_by(PAGE_SIZE) {
             if c.released & (1 << ((p - c.start) / PAGE_SIZE)) != 0 { continue; }
             (*(p as *mut Page)).marks = [0; MARK_WORDS];
-            let i = (p - pages_lo) / PAGE_SIZE;
-            page_map[i / 64] |= 1 << (i % 64);
+            if !page_map.is_empty() {
+                let i = (p - pages_lo) / PAGE_SIZE;
+                page_map[i / 64] |= 1 << (i % 64);
+            }
         }
     }
     let mut large = std::mem::take(&mut *LARGE.lock().unwrap());
@@ -708,7 +793,7 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     let large_lo = large.first().map_or(0, |l| l.0);
     let large_hi = large.iter().map(|l| l.1).max().unwrap_or(0);
     let mut m = Marker {
-        page_map, pages_lo, pages_hi, large_marks: vec![false; large.len()], large, large_lo, large_hi,
+        page_map, chunks: chunks.clone(), pages_lo, pages_hi, large_marks: vec![false; large.len()], large, large_lo, large_hi,
         work: Vec::new(), live_blocks: 0, live_bytes: 0,
     };
 

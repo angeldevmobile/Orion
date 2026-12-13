@@ -3,6 +3,26 @@
 Los cambios notables del lenguaje, la stdlib y las herramientas. Fechas en
 formato AAAA-MM-DD.
 
+## Unreleased
+
+### Performance
+- **The JIT (`--jit`) and native executables (`--build`) free memory.**
+  Strings, lists, dicts and instances were never freed: a loop of 1M
+  temporary strings held 242 MB. A collector (`jit/heap.rs`) now frees what
+  the program no longer reaches; the same loop holds 20 MB and runs 39 %
+  faster (1177 -> 719 ms), since allocating from Orion's own pages is cheaper
+  than the system allocator. Temporary lists, dicts and instances: 104-242 MB
+  -> 20-23 MB. A log-processing script (P6 of the thesis benchmarks): 87 ->
+  56 MB. Loops that allocate nothing run as before. Pages left empty go back
+  to the operating system.
+- **Builtin calls in the JIT copy their arguments to the stack** instead of a
+  new `Vec` per call: 5M `push` calls went from 448 to 181 ms.
+
+### Diagnostics
+- `ORION_GC=0` turns the JIT collector off, `ORION_GC_STRESS=1` collects at
+  every safepoint (to hunt bugs), `ORION_GC_TRACE=1` prints one line per
+  collection.
+
 ## v0.1.12 - 2026-12-02
 
 ### Performance
