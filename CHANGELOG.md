@@ -20,6 +20,17 @@ formato AAAA-MM-DD.
 - **Builtin calls in the JIT copy their arguments to the stack** instead of a
   new `Vec` per call: 5M `push` calls went from 448 to 181 ms.
 
+### Fixed
+- **A write through a path into a dict was lost.** `s["k"]["n"] = 9`,
+  `p[0]["x"] = 5`, `s.k.n = 2`, `c.d["k"] = 3` and `me.d["k"] = v` changed a
+  copy of the inner dict and threw it away, with no error, in the interpreter,
+  the JIT and `--build`. Each changed level now goes back into its parent, down
+  to the variable; every index is still evaluated once, and a copy taken
+  before (`a = s["k"]`) keeps its value. Paths through lists only (`m[i][j]`)
+  already worked and run as fast as before. Through a module alias
+  (`m.datos["k"] = 5`) the write changes the alias's copy, as `m.x = 1`
+  already did; the module's own functions keep seeing their value.
+
 ### Diagnostics
 - `ORION_GC=0` turns the JIT collector off, `ORION_GC_STRESS=1` collects at
   every safepoint (to hunt bugs), `ORION_GC_TRACE=1` prints one line per

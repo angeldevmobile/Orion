@@ -178,6 +178,7 @@ fn is_eligible(instr: &Instruction) -> bool {
             | Instruction::Show
             | Instruction::Pop
             | Instruction::Dup
+            | Instruction::Dup2
             | Instruction::Call(_, _)
             | Instruction::MakeFunction(_, _, _)
             | Instruction::Return
@@ -1358,6 +1359,15 @@ impl<M: Module> CodeGen<M> {
                     // Two copies on the stack: no longer held by a single place.
                     fresh.remove(&top);
                     stack.push(top);
+                }
+                Instruction::Dup2 => {
+                    let n = stack.len();
+                    if n < 2 { return Err("Dup2: pila vacía".into()); }
+                    let (a, b) = (stack[n - 2], stack[n - 1]);
+                    fresh.remove(&a);
+                    fresh.remove(&b);
+                    stack.push(a);
+                    stack.push(b);
                 }
 
                 //    Terminadores                                              

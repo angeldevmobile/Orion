@@ -121,4 +121,5 @@ pub enum Instruction {
     JumpIfTrueOrPop(usize),
     ToBool,              // pop x → push Bool(truthy(x))
     LoadDecimal([u8; 16]), // push decimal literal (`Decimal::serialize`)
+    Dup2,                // [a, b] → [a, b, a, b]: container and key of a nested write
 }

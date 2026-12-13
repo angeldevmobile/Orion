@@ -78,12 +78,43 @@ keep only real builtins in the list (a test that calls each one, like
 Also: `math.sqrt("x")` says `Expected a number, found Str("x")`, Rust's
 debug text; it should say `math.sqrt(): expects a number, got str`.
 
-## Nested dict assignment is silently lost
+## A nested dict write copies the inner dict
 
-`s["k"]["n"] = 9` changes a copy of the inner dict and
-throws it away: `s` keeps the old value, with no error, in the interpreter
-and in the JIT. Since dicts are values, the write has to go back up the
-chain: write the inner dict, then store it into `s["k"]`, then into `s`.
+`s["k"]["n"] = v` now works (see CHANGELOG), but each write copies the whole
+inner dict: in the interpreter the outer dict still holds it, and in the JIT
+`rt_set_index` always copies. 600,000 writes into a two-key inner dict take
+434 ms with `--jit`, against 83 ms for `d["n"] = v`; with a large inner dict
+it is quadratic. Path: in the VM, one instruction that walks the path with
+`Rc::make_mut` (no copy while nothing else holds the inner dict). In the JIT
+the shared bit is not enough yet: copying a dict (copy on write, list `+`,
+`sort`...) leaves its children pointed to from two places without marking
+them, so writing in place would leak into the copy.
+
+## `x[i] += v` can't be written
+
+`+=` and the other compound operators only take a name: `s["k"] += 1` and
+`p.x += 1` are a syntax error, "Expected an identifier in compound
+assignment", reported on the next line instead of this one. Path: parse them
+as `x[i] = x[i] + v` evaluating `x` and `i` once (the path assignment in
+`codegen.rs` already does that).
+
+## A global assigned inside a function: the engines disagree
+
+```orion
+cont = 0
+fn sube() {
+    cont = cont + 1
+    return cont
+}
+show sube()   -- interpreter 1, JIT "Cannot add null + int"
+show cont     -- 0
+```
+
+The interpreter reads the global and writes a new local; the JIT makes
+`cont` a local from the start, so it reads null. Found while testing nested
+writes (2026-12-13). Decide the rule (Python's: a name assigned in a
+function is local, so both should fail; or a write reaches the global) and
+make both engines follow it, with a differential test.
 
 ## What every web app rewrites on top of `router`
 
@@ -319,8 +350,10 @@ decimals, bitwise operators, lists, dicts (`d.k = v`, copies by value),
 instances, and error messages inside `attempt`. It fails if the JIT falls
 back to the interpreter. 2000 programs: no divergence, 71% ran to the end.
 Not covered yet: closures and dynamic calls (the JIT doesn't compile them),
-string methods, module calls, nested collections, errors raised inside
-functions, NaN and infinities.
+string methods, module calls, errors raised inside functions, NaN and
+infinities. A bug both engines share is invisible to it: nested collections
+are covered by `tests/nested_assign.rs` (2026-12-13), which checks reads,
+writes and copies through paths against a model of Orion's semantics.
 
 ## A method that calls another method of `me` loses or misses field writes
 

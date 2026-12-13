@@ -80,6 +80,7 @@ macro_rules! hot_instr {
             | Instruction::ToBool
             | Instruction::Pop
             | Instruction::Dup
+            | Instruction::Dup2
     };
 }
 
@@ -634,6 +635,11 @@ impl VM {
             Instruction::Dup => {
                 let top = self.value_stack.last().cloned().ok_or("Stack vacío en Dup")?;
                 self.value_stack.push(top);
+            }
+            Instruction::Dup2 => {
+                let n = self.value_stack.len();
+                if n < 2 { return Err("Stack vacío en Dup2".to_string()); }
+                self.value_stack.extend_from_within(n - 2..);
             }
             _ => unreachable!("exec_hot con una instrucción no caliente"),
         }
