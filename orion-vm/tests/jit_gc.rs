@@ -284,21 +284,10 @@ show keep[5][39]
     assert!(collections > 100, "only {collections} collections: finished tasks block the collector");
 }
 
-#[test]
-fn gc_aot_executable_collects_and_keeps_live_values() {
-    // `--build` enters through `rt_run_main`: same collector, same results.
-    let src = r#"
-shape P { x: int, y: int }
-keep = []
-i = 0
-while i < 1500 {
-    s = "item " + str(i)
-    d = {"k": s, "n": i}
-    if i % 100 == 0 { keep.push([s, d, P(i, i + 1)]) }
-    i = i + 1
-}
-for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
-"#;
+/// Builds `src` with `--build` and runs the executable under GC stress with
+/// tracing; (interpreter stdout, executable stdout, executable stderr).
+/// None when there is no system linker.
+fn run_aot_under_stress(src: &str) -> Option<(String, String, String)> {
     let dir = std::env::temp_dir().join("orion_gc_aot");
     fs::create_dir_all(&dir).unwrap();
     let id = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -314,10 +303,9 @@ for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
     let log = format!("{b_out}{b_err}");
     if !b_ok || !exe.exists() {
         let _ = fs::remove_file(&orx);
-        // No system linker: nothing to check.
         if log.contains("Linker") || log.contains("linker") || log.contains("program not found") {
             eprintln!("aot: no linker available, test skipped");
-            return;
+            return None;
         }
         panic!("orion --build failed:\n{log}");
     }
@@ -325,11 +313,71 @@ for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
     let (stdout, stderr, ok) = run_exe(&exe, &[], &[("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")], RUN_LIMIT);
     let _ = fs::remove_file(&orx);
     let _ = fs::remove_file(&exe);
-    let stdout = stdout.replace("\r\n", "\n");
     assert!(ok, "{stderr}");
+    let stdout = stdout.replace("\r\n", "\n");
     assert_eq!(vm.replace("\r\n", "\n"), stdout, "executable differs from the interpreter under GC stress");
+    Some((vm, stdout, stderr))
+}
+
+#[test]
+fn gc_aot_executable_collects_and_keeps_live_values() {
+    // `--build` enters through `rt_run_main`: same collector, same results.
+    let Some((_, _, stderr)) = run_aot_under_stress(r#"
+shape P { x: int, y: int }
+keep = []
+i = 0
+while i < 1500 {
+    s = "item " + str(i)
+    d = {"k": s, "n": i}
+    if i % 100 == 0 { keep.push([s, d, P(i, i + 1)]) }
+    i = i + 1
+}
+for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
+"#) else { return };
     let collections = stderr.lines().filter(|l| l.starts_with("[gc]")).count();
     assert!(collections > 1000, "only {collections} collections in the executable");
+}
+
+#[test]
+fn gc_aot_executable_collects_while_tasks_run() {
+    // Workers register, task arguments stay pinned and sleeping or awaiting
+    // threads count as stopped in a native executable too.
+    let Some((_, _, stderr)) = run_aot_under_stress(r#"
+use task
+async fn usa(xs, s, d) {
+    t = 0
+    for x in xs { t = t + len(x) }
+    i = 0
+    while i < 300 {
+        t = t + len("tmp " + str(i))
+        if i % 100 == 0 { task.sleep(1) }
+        i = i + 1
+    }
+    return t + len(s) + len(d["k"])
+}
+ts = []
+k = 0
+while k < 20 {
+    ts.push(usa(["a" + str(k), "bb" + str(k)], "texto " + str(k), {"k": "clave " + str(k)}))
+    k = k + 1
+}
+b = 0
+i = 0
+while i < 2000 {
+    b = b + len("principal " + str(i))
+    i = i + 1
+}
+total = 0
+for t in ts { total = total + await t }
+show total
+show b
+"#) else { return };
+    let with_tasks = stderr.lines()
+        .filter(|l| l.starts_with("[gc]"))
+        .filter_map(|l| l.split(" threads").next()?.rsplit(' ').next()?.parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .count();
+    assert!(with_tasks > 100, "only {with_tasks} collections while tasks ran in the executable");
 }
 
 #[test]
