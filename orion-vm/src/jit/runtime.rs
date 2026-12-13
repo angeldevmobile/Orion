@@ -904,11 +904,15 @@ fn globals() -> &'static Mutex<HashMap<String, i64>> {
 }
 
 /// Values the runtime keeps outside the stack: the collector's other roots.
-pub(crate) fn for_each_root(mut f: impl FnMut(i64)) {
+pub(crate) fn for_each_thread_root(mut f: impl FnMut(i64)) {
     ARG_BUF.with(|b| b.borrow().iter().for_each(|&v| f(v)));
     ORION_ERROR.with(|e| if let Some(v) = *e.borrow() { f(v) });
-    if let Ok(g) = globals().lock() { g.values().for_each(|&v| f(v)); }
     super::runtime_oop::SELF_STACK.with(|s| s.borrow().iter().for_each(|&v| f(v)));
+}
+
+/// Globals are shared: the collector reads them once every thread stopped.
+pub(crate) fn for_each_global(mut f: impl FnMut(i64)) {
+    if let Ok(g) = globals().lock() { g.values().for_each(|&v| f(v)); }
 }
 
 /// Publica un global. Lo emite el nivel superior del programa al asignar.

@@ -388,3 +388,29 @@ show b
 show await g
 "#);
 }
+
+#[test]
+fn gc_globals_replaced_while_a_task_reads_them() {
+    // Globals are shared: they are read when marking, never from a copy a
+    // thread saved when it stopped.
+    assert_same_under_stress(r#"
+async fn lee(n) {
+    t = 0
+    i = 0
+    while i < n {
+        t = t + len(cfg + str(i))
+        i = i + 1
+    }
+    return t
+}
+cfg = "inicio"
+g = lee(3000)
+k = 0
+while k < 3000 {
+    cfg = "valor " + str(k)
+    k = k + 1
+}
+show await g > 0
+show cfg
+"#);
+}

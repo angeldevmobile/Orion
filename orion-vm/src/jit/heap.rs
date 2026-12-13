@@ -7,6 +7,7 @@
 //! while it waits), so tasks never hold collection back for long.
 
 use std::cell::{Cell, UnsafeCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -175,7 +176,7 @@ const STOP_WAIT: Duration = Duration::from_millis(5);
 
 /// Values runtime code keeps where no stack scan sees them: a task's
 /// arguments until its body has run.
-static PINNED: Mutex<Vec<(usize, Vec<i64>)>> = Mutex::new(Vec::new());
+static PINNED: Mutex<Option<HashMap<usize, Vec<i64>>>> = Mutex::new(None);
 static PIN_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct Pinned { id: usize, pub(crate) values: Vec<i64> }
@@ -183,14 +184,14 @@ pub(crate) struct Pinned { id: usize, pub(crate) values: Vec<i64> }
 impl Pinned {
     pub(crate) fn new(values: Vec<i64>) -> Self {
         let id = PIN_ID.fetch_add(1, Ordering::Relaxed);
-        PINNED.lock().unwrap().push((id, values.clone()));
+        PINNED.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, values.clone());
         Pinned { id, values }
     }
 }
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        PINNED.lock().unwrap().retain(|(id, _)| *id != self.id);
+        if let Some(m) = PINNED.lock().unwrap().as_mut() { m.remove(&self.id); }
     }
 }
 
@@ -277,13 +278,14 @@ fn resume(me: &Mutator) {
 }
 
 /// Makes this thread visible to a collector on another thread: its stack
-/// from `low` up, its runtime roots and its pages' tops.
+/// from `low` up, its own runtime roots and its pages' tops. Globals are
+/// shared and read when marking, never from a copy.
 fn publish(me: &Mutator, low: usize) {
     sync_tops();
     me.low.store(low, Ordering::Relaxed);
     let mut r = me.roots.lock().unwrap();
     r.clear();
-    super::runtime::for_each_root(|v| r.push(v as usize));
+    super::runtime::for_each_thread_root(|v| r.push(v as usize));
 }
 
 /// Runs `f`, which waits (a task, a sleep) and touches no Orion value, with
@@ -933,8 +935,8 @@ fn prefetch(p: usize) {
 }
 
 /// Runs with every other thread of compiled code stopped. Marks from the
-/// roots: each thread's stack (conservatively) and runtime roots, globals
-/// and pinned values. Then frees dead large blocks; each thread sweeps its
+/// roots: each thread's stack (conservatively) and runtime roots, and the
+/// current globals and pinned values. Then frees dead large blocks; each thread sweeps its
 /// own pages after it resumes.
 unsafe fn collect() {
     let t0 = Instant::now();
@@ -984,9 +986,10 @@ unsafe fn collect() {
         }
         for &v in t.roots.lock().unwrap().iter() { m.mark(v) }
     }
-    for (_, vs) in PINNED.lock().unwrap().iter() {
+    for vs in PINNED.lock().unwrap().iter().flat_map(|p| p.values()) {
         for &v in vs { m.mark(v as usize) }
     }
+    super::runtime::for_each_global(|v| m.mark(v as usize));
     m.trace();
 
     // Large blocks: freed at once.
