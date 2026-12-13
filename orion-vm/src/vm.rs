@@ -86,6 +86,10 @@ macro_rules! hot_instr {
     };
 }
 
+pub(crate) fn const_reassign(name: &str) -> String {
+    format!("Cannot reassign '{name}': it is a constant")
+}
+
 /// A nested write cannot store a changed dict into a global from a function.
 pub(crate) fn global_dict_write(name: &str) -> String {
     format!("Cannot change the global dict '{name}' inside a function: pass it as an argument and return it")
@@ -726,26 +730,30 @@ impl VM {
                 if n < 2 { return Err("Stack vacío en Dup2".to_string()); }
                 self.value_stack.extend_from_within(n - 2..);
             }
-            // Hot: a list or instance on the path (`m[i][j] = v`) only pops.
+            // Hot. A list or instance on the path (`m[i][j] = v`) changed in place:
+            // nothing above it changed either, and null tells the levels above.
             Instruction::WriteBackIndex => {
                 if matches!(self.value_stack.last(), Some(Value::Dict(_))) {
                     self.set_index()?;
                 } else {
-                    self.pop()?;
-                    self.pop()?;
+                    let n = self.value_stack.len().saturating_sub(3);
+                    self.value_stack.truncate(n);
+                    self.value_stack.push(Value::Null);
                 }
             }
             // A list or instance is the same object: only a changed dict is stored.
             Instruction::WriteBackVar(name) => {
                 let val = self.pop()?;
                 if !matches!(val, Value::Dict(_)) { return Ok(()); }
+                // By depth: a method frame is also named "<main>".
+                let is_main = self.call_stack.len() == 1;
                 let frame = self.call_stack.last_mut().ok_or("Sin frame activo")?;
                 if frame.consts.contains(name) {
-                    return Err(format!("Cannot reassign '{}': it is a constant", name));
+                    return Err(const_reassign(name));
                 }
                 match frame.vars.get_mut(name) {
                     Some(slot) => *slot = val,
-                    None if frame.name == "<main>" => { frame.vars.insert(name.clone(), val); }
+                    None if is_main => { frame.vars.insert(name.clone(), val); }
                     None => return Err(global_dict_write(name)),
                 }
             }
@@ -947,6 +955,8 @@ impl VM {
                     self.set_attr(attr)?;
                 } else {
                     self.pop()?;
+                    self.pop()?;
+                    self.value_stack.push(Value::Null);
                 }
             }
             Instruction::PushSelf => {
@@ -2165,6 +2175,7 @@ impl VM {
                             let f = self.call_stack.pop().unwrap();
                             f.sync_to_instance();
                         }
+                        self.value_stack.truncate(handler.stack_depth);
                         self.value_stack.push(Value::Str(e));
                         self.call_stack.last_mut()
                             .ok_or("Sin frame activo para handle")?

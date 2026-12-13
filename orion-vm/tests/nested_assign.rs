@@ -164,6 +164,49 @@ show m
 }
 
 #[test]
+fn nothing_above_a_list_is_written_back() {
+    // The list changed in place, so the dict above it did not: it must not go
+    // back into `m`, which no longer has that slot.
+    assert_output(r#"
+m = [{"l": [1]}]
+m[0]["l"][0] = m.pop()["l"][0] + 5
+show m
+g = {"l": [{"x": 1}]}
+g["l"][0]["x"] = 2
+show g
+"#, "[]\n{l: [{x: 2}]}\n");
+}
+
+#[test]
+fn a_constant_dict_is_not_changed() {
+    assert_output(r#"
+const d = {"k": {"n": 1}}
+attempt { d["k"]["n"] = 2 } handle e { show e }
+show d
+const e1 = {"k": 1}
+attempt { e1["k"] = 2 } handle e { show e }
+show e1
+"#, "Cannot reassign 'd': it is a constant\n{k: {n: 1}}\nCannot reassign 'e1': it is a constant\n{k: 1}\n");
+}
+
+#[test]
+fn a_method_writing_into_a_global_dict() {
+    assert_output(r#"
+g = {"k": {"n": 1}}
+shape S {
+    x
+    act change() {
+        g["k"]["n"] = 2
+        return g
+    }
+}
+s = S(1)
+attempt { show s.change() } handle e { show e }
+show g
+"#, "Cannot change the global dict 'g' inside a function: pass it as an argument and return it\n{k: {n: 1}}\n");
+}
+
+#[test]
 fn a_nested_write_into_a_global_from_a_function() {
     // A list or instance read from a global changes in place; a dict would
     // need storing back into the global, which is an error in both engines.

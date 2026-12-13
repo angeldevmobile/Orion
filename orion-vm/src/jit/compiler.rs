@@ -33,7 +33,8 @@ struct RuntimeIds {
     set_index_var:   FuncId,  // `d[k] = v` stored back into `d`
     write_back_index:  FuncId,  // nested write: a changed dict into its parent
     write_back_attr:   FuncId,
-    write_back_global: FuncId,
+    write_back_denied: FuncId,
+    fail:              FuncId,  // error with a fixed message
     // Manejo de errores — JIT-3
     set_error:       FuncId,
     take_error:      FuncId,
@@ -341,7 +342,8 @@ impl CodeGen<JITModule> {
         sym!("rt_set_index_var",   super::runtime::rt_set_index_var);
         sym!("rt_write_back_index",  super::runtime::rt_write_back_index);
         sym!("rt_write_back_attr",   super::runtime::rt_write_back_attr);
-        sym!("rt_write_back_global", super::runtime::rt_write_back_global);
+        sym!("rt_write_back_denied", super::runtime::rt_write_back_denied);
+        sym!("rt_fail",              super::runtime::rt_fail);
         sym!("rt_set_error",           super::runtime::rt_set_error);
         sym!("rt_take_error",          super::runtime::rt_take_error);
         sym!("rt_error_pending",       super::runtime::rt_error_pending);
@@ -531,7 +533,8 @@ impl<M: Module> CodeGen<M> {
         let set_index_var   = decl!("rt_set_index_var",   [i, i, i],   [i]);
         let write_back_index  = decl!("rt_write_back_index",  [i, i, i, i], [i]);
         let write_back_attr   = decl!("rt_write_back_attr",   [i, i, i, i], [i]);
-        let write_back_global = decl!("rt_write_back_global", [i, i],       [i]);
+        let write_back_denied = decl!("rt_write_back_denied", [i, i],       [i]);
+        let fail              = decl!("rt_fail",              [i],          [i]);
         let set_error          = decl!("rt_set_error",          [i],         []);
         let take_error         = decl!("rt_take_error",         [],          [i]);
         let raise_exit         = decl!("rt_raise_exit",         [i],         []);
@@ -589,7 +592,7 @@ impl<M: Module> CodeGen<M> {
         self.rt = Some(RuntimeIds {
             make_null, make_int, make_decimal, make_str,
             push_arg, make_list_n, make_dict_n, get_index, set_index, set_index_var,
-            write_back_index, write_back_attr, write_back_global,
+            write_back_index, write_back_attr, write_back_denied, fail,
             set_error, take_error, raise_exit, error_pending,
             read_input, read_input_choices, read_file, write_file, read_env, use_module,
             store_global, load_global,
@@ -784,7 +787,8 @@ impl<M: Module> CodeGen<M> {
         let set_index_var_ref = self.module.declare_func_in_func(rt.set_index_var, &mut ctx.func);
         let write_back_index_ref  = self.module.declare_func_in_func(rt.write_back_index,  &mut ctx.func);
         let write_back_attr_ref   = self.module.declare_func_in_func(rt.write_back_attr,   &mut ctx.func);
-        let write_back_global_ref = self.module.declare_func_in_func(rt.write_back_global, &mut ctx.func);
+        let write_back_denied_ref = self.module.declare_func_in_func(rt.write_back_denied, &mut ctx.func);
+        let fail_ref              = self.module.declare_func_in_func(rt.fail,              &mut ctx.func);
         let set_error_ref          = self.module.declare_func_in_func(rt.set_error,          &mut ctx.func);
         let take_error_ref         = self.module.declare_func_in_func(rt.take_error,         &mut ctx.func);
         let raise_exit_ref         = self.module.declare_func_in_func(rt.raise_exit,         &mut ctx.func);
@@ -874,6 +878,10 @@ impl<M: Module> CodeGen<M> {
         }
 
         let locales = locales_de(instructions, params, field_names.unwrap_or(&[]));
+        // Constants of this body: a later StoreVar into one is an error, as in the VM.
+        let consts: HashSet<&str> = instructions.iter()
+            .filter_map(|i| if let Instruction::StoreConst(n) = i { Some(n.as_str()) } else { None })
+            .collect();
 
         // Declarar variables Cranelift (todas i64 = puntero a OrionVal)
         let mut var_table: HashMap<String, Variable> = HashMap::new();
@@ -977,8 +985,8 @@ impl<M: Module> CodeGen<M> {
         macro_rules! vuelve_a_local {
             ($i:expr) => {
                 match instructions.get($i + 1) {
-                    Some(Instruction::StoreVar(_)) => true,
-                    Some(Instruction::WriteBackVar(n)) => is_main || locales.contains(n),
+                    Some(Instruction::StoreVar(n)) => !consts.contains(n.as_str()),
+                    Some(Instruction::WriteBackVar(n)) => (is_main || locales.contains(n)) && !consts.contains(n.as_str()),
                     _ => false,
                 }
             };
@@ -1113,6 +1121,8 @@ impl<M: Module> CodeGen<M> {
             }};
         }
 
+        // Where a list on a nested write's path skips the root store.
+        let mut salta_raiz: Option<cranelift_codegen::ir::Block> = None;
         for (i, instr) in instructions.iter().enumerate() {
             // Cambio de bloque básico
             if i > 0 && block_starts.contains(&i) {
@@ -1191,17 +1201,43 @@ impl<M: Module> CodeGen<M> {
                         stack.push(builder.use_var(var));
                     }
                 }
-                Instruction::WriteBackVar(name) if !is_main && !locales.contains(name) => {
-                    // A global read from a function: nothing to store for a list
-                    // or instance; a dict is an error, as in the VM.
+                Instruction::WriteBackVar(name)
+                    if (!is_main && !locales.contains(name)) || consts.contains(name.as_str()) =>
+                {
+                    // A global read from a function, or a constant: nothing to store
+                    // for a list or instance; a dict is an error, as in the VM.
                     let val = stack.pop().ok_or("WriteBackVar: pila vacía")?;
-                    let name_ptr = self.cstr_ptr(&mut builder, name);
-                    let call = builder.ins().call(write_back_global_ref, &[val, name_ptr]);
+                    let msg = if consts.contains(name.as_str()) {
+                        crate::vm::const_reassign(name)
+                    } else {
+                        crate::vm::global_dict_write(name)
+                    };
+                    let msg_ptr = self.cstr_ptr(&mut builder, &msg);
+                    let call = builder.ins().call(write_back_denied_ref, &[val, msg_ptr]);
+                    let r = builder.inst_results(call)[0];
+                    check!(r);
+                }
+                Instruction::StoreVar(name) if consts.contains(name.as_str()) => {
+                    stack.pop().ok_or("StoreVar: pila vacía")?;
+                    let msg_ptr = self.cstr_ptr(&mut builder, &crate::vm::const_reassign(name));
+                    let call = builder.ins().call(fail_ref, &[msg_ptr]);
                     let r = builder.inst_results(call)[0];
                     check!(r);
                 }
                 Instruction::StoreVar(name) | Instruction::StoreConst(name) | Instruction::WriteBackVar(name) => {
                     let val = stack.pop().ok_or("StoreVar: pila vacía")?;
+                    // A path's root is a changed dict or null (`rt_write_back_*`):
+                    // only the dict is stored.
+                    let tras_guardar = if matches!(instr, Instruction::WriteBackVar(_)) {
+                        let guarda = builder.create_block();
+                        let sigue = salta_raiz.take().unwrap_or_else(|| builder.create_block());
+                        let cambio = builder.ins().icmp_imm(cranelift_codegen::ir::condcodes::IntCC::NotEqual, val, super::runtime::VAL_NULL);
+                        builder.ins().brif(cambio, guarda, &[], sigue, &[]);
+                        builder.switch_to_block(guarda);
+                        Some(sigue)
+                    } else {
+                        None
+                    };
                     escape!(val);
                     if let Some(&var) = var_table.get(name) {
                         builder.def_var(var, val);
@@ -1217,6 +1253,10 @@ impl<M: Module> CodeGen<M> {
                             let name_ptr = self.cstr_ptr(&mut builder, name);
                             builder.ins().call(set_self_field_ref, &[name_ptr, val]);
                         }
+                    }
+                    if let Some(sigue) = tras_guardar {
+                        builder.ins().jump(sigue, &[]);
+                        builder.switch_to_block(sigue);
                     }
                 }
 
@@ -1500,7 +1540,7 @@ impl<M: Module> CodeGen<M> {
                     let obj = stack.pop().ok_or("SetIndex: pila vacía")?;
                     escape!(val);
                     // `d[k] = v` goes back into `d` (codegen emits StoreVar d): in place.
-                    let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
+                    let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(n)) if !consts.contains(n.as_str()));
                     let f = if de_vuelta { set_index_var_ref } else { set_index_ref };
                     let call = builder.ins().call(f, &[obj, idx, val]);
                     let r = builder.inst_results(call)[0];
@@ -1514,19 +1554,33 @@ impl<M: Module> CodeGen<M> {
                     let parent = stack.pop().ok_or("WriteBackIndex: pila vacía")?;
                     escape!(child);
                     // Only a changed dict goes back: a list on the path (`m[i][j]`)
-                    // skips the call.
+                    // skips the call and leaves null, so the levels above skip too.
                     let llama = builder.create_block();
-                    let fin = builder.create_block();
-                    builder.append_block_param(fin, types::I64);
                     let es_dict = inline::is_dict(&mut builder, child);
-                    builder.ins().brif(es_dict, llama, &[], fin, &[parent]);
-                    builder.switch_to_block(llama);
-                    let in_place = builder.ins().iconst(types::I64, vuelve_a_local!(i) as i64);
-                    let call = builder.ins().call(write_back_index_ref, &[parent, idx, child, in_place]);
-                    let escrito = builder.inst_results(call)[0];
-                    builder.ins().jump(fin, &[escrito]);
-                    builder.switch_to_block(fin);
-                    let r = builder.block_params(fin)[0];
+                    let local = vuelve_a_local!(i);
+                    let in_place = local as i64;
+                    let r = if local && matches!(instructions.get(i + 1), Some(Instruction::WriteBackVar(_))) {
+                        // Right before the root store: a list jumps past it.
+                        let salta = builder.create_block();
+                        builder.ins().brif(es_dict, llama, &[], salta, &[]);
+                        salta_raiz = Some(salta);
+                        builder.switch_to_block(llama);
+                        let in_place = builder.ins().iconst(types::I64, in_place);
+                        let call = builder.ins().call(write_back_index_ref, &[parent, idx, child, in_place]);
+                        builder.inst_results(call)[0]
+                    } else {
+                        let fin = builder.create_block();
+                        builder.append_block_param(fin, types::I64);
+                        let nulo = builder.ins().iconst(types::I64, crate::jit::runtime::VAL_NULL);
+                        builder.ins().brif(es_dict, llama, &[], fin, &[nulo]);
+                        builder.switch_to_block(llama);
+                        let in_place = builder.ins().iconst(types::I64, in_place);
+                        let call = builder.ins().call(write_back_index_ref, &[parent, idx, child, in_place]);
+                        let escrito = builder.inst_results(call)[0];
+                        builder.ins().jump(fin, &[escrito]);
+                        builder.switch_to_block(fin);
+                        builder.block_params(fin)[0]
+                    };
                     // Only ever stored back into the slot it came from.
                     fresh.insert(r);
                     stack.push(r);
@@ -1554,7 +1608,7 @@ impl<M: Module> CodeGen<M> {
                     } else {
                         // Leaves the object on the stack, like the VM: the codegen
                         // follows with StoreVar (write-back) or Pop.
-                        let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
+                        let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(n)) if !consts.contains(n.as_str()));
                         let f = if de_vuelta { set_attr_var_ref } else { set_attr_ref };
                         builder.ins().call(f, &[obj, name_ptr, val])
                     };

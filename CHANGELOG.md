@@ -34,6 +34,12 @@ formato AAAA-MM-DD.
   used to vanish. Through a module alias
   (`m.datos["k"] = 5`) the write changes the alias's copy, as `m.x = 1`
   already did; the module's own functions keep seeing their value.
+- **The JIT let a constant dict be changed.** `const D = {...}` followed by
+  `D["k"] = 1` (or a nested path) changed `D` under `--jit` and `--build`;
+  it is now the interpreter's error "Cannot reassign 'D': it is a constant".
+- **A failed expression inside `attempt` left values on the interpreter's
+  stack.** After the `handle`, they piled up in loops; the stack is now cut
+  back to where the `attempt` began, also in constructors and HTTP handlers.
 
 ### Diagnostics
 - `ORION_GC=0` turns the JIT collector off, `ORION_GC_STRESS=1` collects at

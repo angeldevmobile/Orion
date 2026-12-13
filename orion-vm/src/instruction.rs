@@ -123,8 +123,9 @@ pub enum Instruction {
     LoadDecimal([u8; 16]), // push decimal literal (`Decimal::serialize`)
     Dup2,                // [a, b] → [a, b, a, b]: container and key of a nested write
     // Going back up a nested write: only a changed dict is stored into its
-    // parent; a list or instance was changed in place and is left alone.
-    WriteBackIndex,          // [parent, key, child] → parent
-    WriteBackAttr(String),   // [parent, child] → parent
-    WriteBackVar(String),    // pop root: stored if local; a dict in a global is an error
+    // parent. A list or instance changed in place, so nothing above it did:
+    // null instead of the parent makes the levels above skip too.
+    WriteBackIndex,          // [parent, key, child] → parent, or null
+    WriteBackAttr(String),   // [parent, child] → parent, or null
+    WriteBackVar(String),    // pop root: a dict is stored if local, an error in a global
 }
