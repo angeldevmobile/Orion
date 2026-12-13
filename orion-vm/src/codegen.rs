@@ -397,31 +397,11 @@ impl Codegen {
             }
             Stmt::AssignIndex { object, index, value, line, .. } => {
                 self.current_line = line;
-                let var_name = if let Expr::Ident(n) = &object { Some(n.clone()) } else { None };
-                self.compile_expr_main(&object)?;
-                self.compile_expr_main(&index)?;
-                self.compile_expr_main(&value)?;
-                self.emit(Instruction::SetIndex);
-                match var_name {
-                    Some(name) => { self.emit(Instruction::StoreVar(name)); }
-                    None => { self.emit(Instruction::Pop); }
-                }
+                self.compile_assign_main(&object, Target::Index(&index), &value)?;
             }
             Stmt::AssignAttr { object, attr, value, line, .. } => {
                 self.current_line = line;
-                // Si el objeto es una variable (no `me`), reescribimos su valor tras
-                // SetAttr: necesario para dicts (por valor); inofensivo para instancias.
-                let var_name = match &object {
-                    Expr::Ident(n) if n != "me" => Some(n.clone()),
-                    _ => None,
-                };
-                self.compile_expr_main(&object)?;
-                self.compile_expr_main(&value)?;
-                self.emit(Instruction::SetAttr(attr));
-                match var_name {
-                    Some(name) => { self.emit(Instruction::StoreVar(name)); }
-                    None => { self.emit(Instruction::Pop); }
-                }
+                self.compile_assign_main(&object, Target::Attr(&attr), &value)?;
             }
             Stmt::Show { value, line, .. } => {
                 self.current_line = line;
@@ -774,6 +754,22 @@ impl Codegen {
         }
         Ok(())
     }
+
+    fn compile_assign_main(&mut self, object: &Expr, target: Target<'_>, value: &Expr) -> Result<(), CodegenError> {
+        let mut extra_fns: Vec<(String, FunctionDef)> = Vec::new();
+        compile_assign_into(
+            &mut self.main_instrs,
+            &mut self.main_lines,
+            self.current_line,
+            &self.async_fns,
+            &mut extra_fns,
+            object, target, value,
+        )?;
+        for (name, func) in extra_fns {
+            self.functions.insert(name, func);
+        }
+        Ok(())
+    }
 }
 
 //    FnCompiler — compilador de cuerpos de función                             
@@ -841,29 +837,11 @@ impl FnCompiler {
             }
             Stmt::AssignIndex { object, index, value, line, .. } => {
                 self.current_line = *line;
-                let var_name = if let Expr::Ident(n) = object { Some(n.clone()) } else { None };
-                self.compile_expr(object, async_fns)?;
-                self.compile_expr(index, async_fns)?;
-                self.compile_expr(value, async_fns)?;
-                self.emit(Instruction::SetIndex);
-                match var_name {
-                    Some(name) => { self.emit(Instruction::StoreVar(name)); }
-                    None => { self.emit(Instruction::Pop); }
-                }
+                self.compile_assign(object, Target::Index(index), value, async_fns)?;
             }
             Stmt::AssignAttr { object, attr, value, line, .. } => {
                 self.current_line = *line;
-                let var_name = match object {
-                    Expr::Ident(n) if n != "me" => Some(n.clone()),
-                    _ => None,
-                };
-                self.compile_expr(object, async_fns)?;
-                self.compile_expr(value, async_fns)?;
-                self.emit(Instruction::SetAttr(attr.clone()));
-                match var_name {
-                    Some(name) => { self.emit(Instruction::StoreVar(name)); }
-                    None => { self.emit(Instruction::Pop); }
-                }
+                self.compile_assign(object, Target::Attr(attr), value, async_fns)?;
             }
             Stmt::Show { value, line, .. } => {
                 self.current_line = *line;
@@ -1212,9 +1190,94 @@ impl FnCompiler {
         self.pending_lambdas.extend(extra_fns);
         Ok(())
     }
+
+    fn compile_assign(&mut self, object: &Expr, target: Target<'_>, value: &Expr, async_fns: &std::collections::HashSet<String>) -> Result<(), CodegenError> {
+        let mut extra_fns: Vec<(String, FunctionDef)> = Vec::new();
+        compile_assign_into(&mut self.instrs, &mut self.lines, self.current_line, async_fns, &mut extra_fns, object, target, value)?;
+        self.pending_lambdas.extend(extra_fns);
+        Ok(())
+    }
 }
 
-//    compile_expr_into — compartida entre Codegen y FnCompiler                  
+/// Last step of an assignment target: `obj[index] = v` or `obj.attr = v`.
+enum Target<'a> {
+    Index(&'a Expr),
+    Attr(&'a str),
+}
+
+/// `a[i].b[j] = v`: dicts are values, so each changed container is written
+/// back into its parent, down to the variable. Every index is evaluated once.
+fn compile_assign_into(
+    instrs: &mut Vec<Instruction>,
+    lines:  &mut Vec<u32>,
+    current_line: u32,
+    async_fns: &std::collections::HashSet<String>,
+    extra_fns: &mut Vec<(String, FunctionDef)>,
+    object: &Expr,
+    target: Target<'_>,
+    value: &Expr,
+) -> Result<(), CodegenError> {
+    macro_rules! emit {
+        ($i:expr) => {{ instrs.push($i); lines.push(current_line); }}
+    }
+    // Push the root and walk down to `object`; `steps` remembers how to go back up.
+    let mut steps: Vec<Option<&str>> = Vec::new();
+    let mut chain: Vec<&Expr> = Vec::new();
+    let mut root = object;
+    loop {
+        match root {
+            Expr::Index { object, .. } | Expr::AttrAccess { object, .. } => {
+                chain.push(root);
+                root = object;
+            }
+            _ => break,
+        }
+    }
+    compile_expr_into(instrs, lines, current_line, async_fns, extra_fns, root)?;
+    for e in chain.iter().rev() {
+        match e {
+            Expr::Index { index, .. } => {
+                compile_expr_into(instrs, lines, current_line, async_fns, extra_fns, index)?;
+                emit!(Instruction::Dup2);
+                emit!(Instruction::GetIndex);
+                steps.push(None);
+            }
+            Expr::AttrAccess { attr, .. } => {
+                emit!(Instruction::Dup);
+                emit!(Instruction::GetAttr(attr.clone()));
+                steps.push(Some(attr));
+            }
+            _ => unreachable!(),
+        }
+    }
+    match target {
+        Target::Index(index) => {
+            compile_expr_into(instrs, lines, current_line, async_fns, extra_fns, index)?;
+            compile_expr_into(instrs, lines, current_line, async_fns, extra_fns, value)?;
+            emit!(Instruction::SetIndex);
+        }
+        Target::Attr(attr) => {
+            compile_expr_into(instrs, lines, current_line, async_fns, extra_fns, value)?;
+            emit!(Instruction::SetAttr(attr.to_string()));
+        }
+    }
+    for step in steps.iter().rev() {
+        match step {
+            None => emit!(Instruction::WriteBackIndex),
+            Some(attr) => emit!(Instruction::WriteBackAttr(attr.to_string())),
+        }
+    }
+    // A variable gets the new value; `me` and other expressions are shared.
+    // A path writes back without a StoreVar, which would make the root local.
+    match root {
+        Expr::Ident(name) if name != "me" && steps.is_empty() => emit!(Instruction::StoreVar(name.clone())),
+        Expr::Ident(name) if name != "me" => emit!(Instruction::WriteBackVar(name.clone())),
+        _ => emit!(Instruction::Pop),
+    }
+    Ok(())
+}
+
+//    compile_expr_into — compartida entre Codegen y FnCompiler
 
 fn compile_expr_into(
     instrs: &mut Vec<Instruction>,

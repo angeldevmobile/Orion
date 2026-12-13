@@ -703,6 +703,50 @@ pub extern "C" fn rt_set_index_var(obj: i64, idx: i64, val: i64) -> i64 {
     }
 }
 
+/// Going back up a nested write: only a changed dict goes into the parent
+/// (`in_place` when the parent then goes back into its own variable).
+/// Anything else changed in place: null makes the levels above skip too.
+#[no_mangle]
+pub extern "C" fn rt_write_back_index(parent: i64, idx: i64, child: i64, in_place: i64) -> i64 {
+    if unsafe { decode_val(child).tag } != TAG_DICT { return VAL_NULL; }
+    let r = if in_place != 0 { rt_set_index_var(parent, idx, child) } else { rt_set_index(parent, idx, child) };
+    above(parent, r)
+}
+
+/// What goes on up: a dict parent is a new value; a list or instance changed
+/// in place (null); 0 is a pending error.
+fn above(parent: i64, r: i64) -> i64 {
+    if r == 0 || unsafe { decode_val(parent).tag } == TAG_DICT { r } else { VAL_NULL }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_write_back_attr(parent: i64, name_ptr: i64, child: i64, in_place: i64) -> i64 {
+    if unsafe { decode_val(child).tag } != TAG_DICT { return VAL_NULL; }
+    let r = if in_place != 0 {
+        super::runtime_oop::rt_set_attr_var(parent, name_ptr, child)
+    } else {
+        super::runtime_oop::rt_set_attr(parent, name_ptr, child)
+    };
+    above(parent, r)
+}
+
+/// The root of a nested write can't be stored (a global read from a function,
+/// or a constant): fine for a list or instance, changed in place; an error
+/// with `msg_ptr` for a dict.
+#[no_mangle]
+pub extern "C" fn rt_write_back_denied(val: i64, msg_ptr: i64) -> i64 {
+    unsafe {
+        if decode_val(val).tag == TAG_DICT { return fallar(cstr_to_str(msg_ptr)); }
+    }
+    VAL_NULL
+}
+
+/// An error with a fixed message (`StoreVar` into a constant).
+#[no_mangle]
+pub extern "C" fn rt_fail(msg_ptr: i64) -> i64 {
+    unsafe { fallar(cstr_to_str(msg_ptr)) }
+}
+
 //     Lógica
 
 #[no_mangle]

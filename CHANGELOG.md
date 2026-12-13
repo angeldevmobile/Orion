@@ -20,6 +20,27 @@ formato AAAA-MM-DD.
 - **Builtin calls in the JIT copy their arguments to the stack** instead of a
   new `Vec` per call: 5M `push` calls went from 448 to 181 ms.
 
+### Fixed
+- **A write through a path into a dict was lost.** `s["k"]["n"] = 9`,
+  `p[0]["x"] = 5`, `s.k.n = 2`, `c.d["k"] = 3` and `me.d["k"] = v` changed a
+  copy of the inner dict and threw it away, with no error, in the interpreter,
+  the JIT and `--build`. Each changed level now goes back into its parent, down
+  to the variable; every index is still evaluated once, and a copy taken
+  before (`a = s["k"]`) keeps its value. A list or instance on the path is
+  changed in place and not written back, so paths through lists only
+  (`m[i][j]`) behave and run as before. Inside a function, a path from a
+  global list or instance works; from a global dict it is now an error
+  ("Cannot change the global dict 'g' inside a function"), where the write
+  used to vanish. Through a module alias
+  (`m.datos["k"] = 5`) the write changes the alias's copy, as `m.x = 1`
+  already did; the module's own functions keep seeing their value.
+- **The JIT let a constant dict be changed.** `const D = {...}` followed by
+  `D["k"] = 1` (or a nested path) changed `D` under `--jit` and `--build`;
+  it is now the interpreter's error "Cannot reassign 'D': it is a constant".
+- **A failed expression inside `attempt` left values on the interpreter's
+  stack.** After the `handle`, they piled up in loops; the stack is now cut
+  back to where the `attempt` began, also in constructors and HTTP handlers.
+
 ### Diagnostics
 - `ORION_GC=0` turns the JIT collector off, `ORION_GC_STRESS=1` collects at
   every safepoint (to hunt bugs), `ORION_GC_TRACE=1` prints one line per

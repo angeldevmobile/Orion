@@ -80,7 +80,19 @@ macro_rules! hot_instr {
             | Instruction::ToBool
             | Instruction::Pop
             | Instruction::Dup
+            | Instruction::Dup2
+            | Instruction::WriteBackIndex
+            | Instruction::WriteBackVar(_)
     };
+}
+
+pub(crate) fn const_reassign(name: &str) -> String {
+    format!("Cannot reassign '{name}': it is a constant")
+}
+
+/// A nested write cannot store a changed dict into a global from a function.
+pub(crate) fn global_dict_write(name: &str) -> String {
+    format!("Cannot change the global dict '{name}' inside a function: pass it as an argument and return it")
 }
 
 /// Variables y constantes de un frame. Hash Fx en vez de SipHash: cada
@@ -165,6 +177,8 @@ impl CallFrame {
 struct ErrorHandler {
     handler_addr: usize,
     frame_depth: usize,
+    /// Value stack height at `attempt`: what a failed expression left above goes.
+    stack_depth: usize,
 }
 
 pub struct VM {
@@ -485,11 +499,86 @@ impl VM {
         Ok(false)
     }
 
+    /// `obj[idx] = val`: leaves the changed object on the stack.
+    fn set_index(&mut self) -> Result<(), String> {
+        let val = self.pop()?;
+        let idx = self.pop()?;
+        let obj = self.pop()?;
+        match (obj, idx) {
+            (Value::List(items), Value::Int(i)) => {
+                if crate::gc::is_container(&val) {
+                    self.gc.register_list(&items);
+                }
+                {
+                    let mut items_mut = items.borrow_mut();
+                    let i_usize = if i < 0 {
+                        (items_mut.len() as i64 + i) as usize
+                    } else {
+                        i as usize
+                    };
+                    if i_usize >= items_mut.len() {
+                        return Err(format!("Index {} out of range in SetIndex", i));
+                    }
+                    items_mut[i_usize] = val;
+                }
+                self.value_stack.push(Value::List(items));
+            }
+            (Value::Dict(mut map), idx) => {
+                let key = match idx {
+                    Value::Str(s) => s,
+                    other => other.to_string(),
+                };
+                self.release_store_target(&map);
+                Rc::make_mut(&mut map).insert(key, val);
+                self.value_stack.push(Value::Dict(map));
+            }
+            _ => return Err("SetIndex: unsupported type".to_string()),
+        }
+        Ok(())
+    }
+
+    /// `obj.attr = val`: leaves the changed object on the stack.
+    fn set_attr(&mut self, attr: &String) -> Result<(), String> {
+        let val = self.pop()?;
+        let obj = self.pop()?;
+        match obj {
+            Value::Instance(inst_rc) => {
+                inst_rc.borrow_mut().fields.insert(attr.clone(), val.clone());
+                // Si es la instancia actual del frame, sincronizar también la var local
+                // para que sync_to_instance no sobreescriba al retornar el método.
+                if let Some(frame) = self.call_stack.last_mut() {
+                    if frame.self_instance.as_ref()
+                        .map(|r| Rc::ptr_eq(r, &inst_rc))
+                        .unwrap_or(false)
+                    {
+                        frame.vars.insert(attr.clone(), val);
+                    }
+                }
+                // Devolver el objeto para el write-back de AssignAttr (StoreVar).
+                self.value_stack.push(Value::Instance(inst_rc));
+            }
+            // Dicts son por valor: insertamos y devolvemos el dict modificado;
+            // AssignAttr lo re-asigna a la variable (igual que v["k"] = val).
+            Value::Dict(mut map) => {
+                self.release_store_target(&map);
+                Rc::make_mut(&mut map).insert(attr.clone(), val);
+                self.value_stack.push(Value::Dict(map));
+            }
+            _ => return Err(format!(
+                "SetAttr '{}': solo se puede asignar atributo a instancias o dicts", attr
+            )),
+        }
+        Ok(())
+    }
+
     /// `d[k] = v` is `LoadVar d .. SetIndex; StoreVar d`: drops the variable's own
     /// reference to the dict so the write does not copy it; StoreVar puts it back.
     fn release_store_target(&mut self, map: &Rc<IndexMap<String, Value>>) {
         let Some(frame) = self.call_stack.last_mut() else { return };
-        let Some(Instruction::StoreVar(name)) = frame.instructions.get(frame.ip) else { return };
+        let name = match frame.instructions.get(frame.ip) {
+            Some(Instruction::StoreVar(name)) | Some(Instruction::WriteBackVar(name)) => name,
+            _ => return,
+        };
         if frame.consts.contains(name) { return; }
         if let Some(slot) = frame.vars.get_mut(name) {
             if matches!(slot, Value::Dict(m) if Rc::ptr_eq(m, map)) {
@@ -505,6 +594,7 @@ impl VM {
                 let f = self.call_stack.pop().unwrap();
                 f.sync_to_instance();
             }
+            self.value_stack.truncate(handler.stack_depth);
             self.value_stack.push(Value::Str(e));
             let frame = self.call_stack.last_mut()
                 .ok_or("Sin frame activo para handle")?;
@@ -635,6 +725,38 @@ impl VM {
                 let top = self.value_stack.last().cloned().ok_or("Stack vacío en Dup")?;
                 self.value_stack.push(top);
             }
+            Instruction::Dup2 => {
+                let n = self.value_stack.len();
+                if n < 2 { return Err("Stack vacío en Dup2".to_string()); }
+                self.value_stack.extend_from_within(n - 2..);
+            }
+            // Hot. A list or instance on the path (`m[i][j] = v`) changed in place:
+            // nothing above it changed either, and null tells the levels above.
+            Instruction::WriteBackIndex => {
+                if matches!(self.value_stack.last(), Some(Value::Dict(_))) {
+                    self.set_index()?;
+                } else {
+                    let n = self.value_stack.len().saturating_sub(3);
+                    self.value_stack.truncate(n);
+                    self.value_stack.push(Value::Null);
+                }
+            }
+            // A list or instance is the same object: only a changed dict is stored.
+            Instruction::WriteBackVar(name) => {
+                let val = self.pop()?;
+                if !matches!(val, Value::Dict(_)) { return Ok(()); }
+                // By depth: a method frame is also named "<main>".
+                let is_main = self.call_stack.len() == 1;
+                let frame = self.call_stack.last_mut().ok_or("Sin frame activo")?;
+                if frame.consts.contains(name) {
+                    return Err(const_reassign(name));
+                }
+                match frame.vars.get_mut(name) {
+                    Some(slot) => *slot = val,
+                    None if is_main => { frame.vars.insert(name.clone(), val); }
+                    None => return Err(global_dict_write(name)),
+                }
+            }
             _ => unreachable!("exec_hot con una instrucción no caliente"),
         }
         Ok(())
@@ -707,6 +829,7 @@ impl VM {
                 self.error_handlers.push(ErrorHandler {
                     handler_addr,
                     frame_depth: self.call_stack.len(),
+                    stack_depth: self.value_stack.len(),
                 });
             }
             &Instruction::EndAttempt(end_addr) => {
@@ -826,35 +949,14 @@ impl VM {
                     _ => return Err(format!("GetAttr '{}': not an instance or module", attr)),
                 }
             }
-            Instruction::SetAttr(attr) => {
-                let val = self.pop()?;
-                let obj = self.pop()?;
-                match obj {
-                    Value::Instance(inst_rc) => {
-                        inst_rc.borrow_mut().fields.insert(attr.clone(), val.clone());
-                        // Si es la instancia actual del frame, sincronizar también la var local
-                        // para que sync_to_instance no sobreescriba al retornar el método.
-                        if let Some(frame) = self.call_stack.last_mut() {
-                            if frame.self_instance.as_ref()
-                                .map(|r| Rc::ptr_eq(r, &inst_rc))
-                                .unwrap_or(false)
-                            {
-                                frame.vars.insert(attr.clone(), val);
-                            }
-                        }
-                        // Devolver el objeto para el write-back de AssignAttr (StoreVar).
-                        self.value_stack.push(Value::Instance(inst_rc));
-                    }
-                    // Dicts son por valor: insertamos y devolvemos el dict modificado;
-                    // AssignAttr lo re-asigna a la variable (igual que v["k"] = val).
-                    Value::Dict(mut map) => {
-                        self.release_store_target(&map);
-                        Rc::make_mut(&mut map).insert(attr.clone(), val);
-                        self.value_stack.push(Value::Dict(map));
-                    }
-                    _ => return Err(format!(
-                        "SetAttr '{}': solo se puede asignar atributo a instancias o dicts", attr
-                    )),
+            Instruction::SetAttr(attr) => self.set_attr(attr)?,
+            Instruction::WriteBackAttr(attr) => {
+                if matches!(self.value_stack.last(), Some(Value::Dict(_))) {
+                    self.set_attr(attr)?;
+                } else {
+                    self.pop()?;
+                    self.pop()?;
+                    self.value_stack.push(Value::Null);
                 }
             }
             Instruction::PushSelf => {
@@ -1313,41 +1415,7 @@ impl VM {
                     _ => return Err("GetIndex: unsupported type".to_string()),
                 }
             }
-            Instruction::SetIndex => {
-                let val = self.pop()?;
-                let idx = self.pop()?;
-                let obj = self.pop()?;
-                match (obj, idx) {
-                    (Value::List(items), Value::Int(i)) => {
-                        if crate::gc::is_container(&val) {
-                            self.gc.register_list(&items);
-                        }
-                        {
-                            let mut items_mut = items.borrow_mut();
-                            let i_usize = if i < 0 {
-                                (items_mut.len() as i64 + i) as usize
-                            } else {
-                                i as usize
-                            };
-                            if i_usize >= items_mut.len() {
-                                return Err(format!("Index {} out of range in SetIndex", i));
-                            }
-                            items_mut[i_usize] = val;
-                        }
-                        self.value_stack.push(Value::List(items));
-                    }
-                    (Value::Dict(mut map), idx) => {
-                        let key = match idx {
-                            Value::Str(s) => s,
-                            other => other.to_string(),
-                        };
-                        self.release_store_target(&map);
-                        Rc::make_mut(&mut map).insert(key, val);
-                        self.value_stack.push(Value::Dict(map));
-                    }
-                    _ => return Err("SetIndex: unsupported type".to_string()),
-                }
-            }
+            Instruction::SetIndex => self.set_index()?,
 
             //    Stack                                                         
 
@@ -2107,6 +2175,7 @@ impl VM {
                             let f = self.call_stack.pop().unwrap();
                             f.sync_to_instance();
                         }
+                        self.value_stack.truncate(handler.stack_depth);
                         self.value_stack.push(Value::Str(e));
                         self.call_stack.last_mut()
                             .ok_or("Sin frame activo para handle")?
@@ -4193,6 +4262,27 @@ mod tests {
             Instruction::Halt,
         ]).unwrap();
         assert_eq!(r, Value::Str("capturado".into()));
+    }
+
+    #[test]
+    fn test_attempt_drops_operands_of_the_failed_expression() {
+        // `s["missing"]["n"] = 1` fails after Dup2 left the dict and key on the
+        // stack: the handler must start from the stack `attempt` saw.
+        let mut vm = make_vm(vec![
+            Instruction::LoadInt(7),
+            Instruction::BeginAttempt(9),
+            Instruction::MakeDict(0),
+            Instruction::LoadStr("missing".into()),
+            Instruction::Dup2,
+            Instruction::GetIndex,
+            Instruction::LoadInt(1),
+            Instruction::SetIndex,
+            Instruction::Pop,
+            Instruction::StoreVar("e".into()),
+            Instruction::Halt,
+        ]);
+        vm.run_raw().unwrap();
+        assert_eq!(vm.value_stack, vec![Value::Int(7)]);
     }
 
     #[test]
