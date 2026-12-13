@@ -111,7 +111,12 @@ show cont     -- 0
 ```
 
 The interpreter reads the global and writes a new local; the JIT makes
-`cont` a local from the start, so it reads null. Found while testing nested
+`cont` a local from the start, so it reads null. The same goes for
+`l[0] = v` on a global list inside a function: it works in the interpreter
+and fails in the JIT ("SetIndex: unsupported type"), because the write-back
+`StoreVar l` makes `l` local. A nested path (`l[0][1] = v`) writes back with
+`WriteBackVar`, which does not make the name local: a global list changes,
+and a global dict is an error in both engines. Found while testing nested
 writes (2026-12-13). Decide the rule (Python's: a name assigned in a
 function is local, so both should fail; or a write reaches the global) and
 make both engines follow it, with a differential test.

@@ -703,6 +703,36 @@ pub extern "C" fn rt_set_index_var(obj: i64, idx: i64, val: i64) -> i64 {
     }
 }
 
+/// Going back up a nested write: only a changed dict goes into the parent
+/// (`in_place` when the parent then goes back into its own variable).
+#[no_mangle]
+pub extern "C" fn rt_write_back_index(parent: i64, idx: i64, child: i64, in_place: i64) -> i64 {
+    if unsafe { decode_val(child).tag } != TAG_DICT { return parent; }
+    if in_place != 0 { rt_set_index_var(parent, idx, child) } else { rt_set_index(parent, idx, child) }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_write_back_attr(parent: i64, name_ptr: i64, child: i64, in_place: i64) -> i64 {
+    if unsafe { decode_val(child).tag } != TAG_DICT { return parent; }
+    if in_place != 0 {
+        super::runtime_oop::rt_set_attr_var(parent, name_ptr, child)
+    } else {
+        super::runtime_oop::rt_set_attr(parent, name_ptr, child)
+    }
+}
+
+/// The root of a nested write is a global read from a function: a list or
+/// instance changed in place; a dict would need storing, which is an error.
+#[no_mangle]
+pub extern "C" fn rt_write_back_global(val: i64, name_ptr: i64) -> i64 {
+    unsafe {
+        if decode_val(val).tag == TAG_DICT {
+            return fallar(crate::vm::global_dict_write(cstr_to_str(name_ptr)));
+        }
+    }
+    VAL_NULL
+}
+
 //     Lógica
 
 #[no_mangle]

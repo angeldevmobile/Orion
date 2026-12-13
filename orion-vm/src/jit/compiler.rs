@@ -31,6 +31,9 @@ struct RuntimeIds {
     get_index:       FuncId,
     set_index:       FuncId,
     set_index_var:   FuncId,  // `d[k] = v` stored back into `d`
+    write_back_index:  FuncId,  // nested write: a changed dict into its parent
+    write_back_attr:   FuncId,
+    write_back_global: FuncId,
     // Manejo de errores — JIT-3
     set_error:       FuncId,
     take_error:      FuncId,
@@ -179,6 +182,9 @@ fn is_eligible(instr: &Instruction) -> bool {
             | Instruction::Pop
             | Instruction::Dup
             | Instruction::Dup2
+            | Instruction::WriteBackIndex
+            | Instruction::WriteBackAttr(_)
+            | Instruction::WriteBackVar(_)
             | Instruction::Call(_, _)
             | Instruction::MakeFunction(_, _, _)
             | Instruction::Return
@@ -333,6 +339,9 @@ impl CodeGen<JITModule> {
         sym!("rt_get_index",       super::runtime::rt_get_index);
         sym!("rt_set_index",       super::runtime::rt_set_index);
         sym!("rt_set_index_var",   super::runtime::rt_set_index_var);
+        sym!("rt_write_back_index",  super::runtime::rt_write_back_index);
+        sym!("rt_write_back_attr",   super::runtime::rt_write_back_attr);
+        sym!("rt_write_back_global", super::runtime::rt_write_back_global);
         sym!("rt_set_error",           super::runtime::rt_set_error);
         sym!("rt_take_error",          super::runtime::rt_take_error);
         sym!("rt_error_pending",       super::runtime::rt_error_pending);
@@ -520,6 +529,9 @@ impl<M: Module> CodeGen<M> {
         let get_index       = decl!("rt_get_index",       [i, i],      [i]);
         let set_index       = decl!("rt_set_index",       [i, i, i],   [i]);
         let set_index_var   = decl!("rt_set_index_var",   [i, i, i],   [i]);
+        let write_back_index  = decl!("rt_write_back_index",  [i, i, i, i], [i]);
+        let write_back_attr   = decl!("rt_write_back_attr",   [i, i, i, i], [i]);
+        let write_back_global = decl!("rt_write_back_global", [i, i],       [i]);
         let set_error          = decl!("rt_set_error",          [i],         []);
         let take_error         = decl!("rt_take_error",         [],          [i]);
         let raise_exit         = decl!("rt_raise_exit",         [i],         []);
@@ -577,6 +589,7 @@ impl<M: Module> CodeGen<M> {
         self.rt = Some(RuntimeIds {
             make_null, make_int, make_decimal, make_str,
             push_arg, make_list_n, make_dict_n, get_index, set_index, set_index_var,
+            write_back_index, write_back_attr, write_back_global,
             set_error, take_error, raise_exit, error_pending,
             read_input, read_input_choices, read_file, write_file, read_env, use_module,
             store_global, load_global,
@@ -769,6 +782,9 @@ impl<M: Module> CodeGen<M> {
         let get_index_ref   = self.module.declare_func_in_func(rt.get_index,       &mut ctx.func);
         let set_index_ref   = self.module.declare_func_in_func(rt.set_index,       &mut ctx.func);
         let set_index_var_ref = self.module.declare_func_in_func(rt.set_index_var, &mut ctx.func);
+        let write_back_index_ref  = self.module.declare_func_in_func(rt.write_back_index,  &mut ctx.func);
+        let write_back_attr_ref   = self.module.declare_func_in_func(rt.write_back_attr,   &mut ctx.func);
+        let write_back_global_ref = self.module.declare_func_in_func(rt.write_back_global, &mut ctx.func);
         let set_error_ref          = self.module.declare_func_in_func(rt.set_error,          &mut ctx.func);
         let take_error_ref         = self.module.declare_func_in_func(rt.take_error,         &mut ctx.func);
         let raise_exit_ref         = self.module.declare_func_in_func(rt.raise_exit,         &mut ctx.func);
@@ -955,6 +971,17 @@ impl<M: Module> CodeGen<M> {
                 builder.ins().brif($v, sigue, &[], destino, &[]);
                 builder.switch_to_block(sigue);
             }};
+        }
+        // A changed dict that next goes back into a variable of this body can
+        // be written in place (unless shared), as `d[k] = v` does.
+        macro_rules! vuelve_a_local {
+            ($i:expr) => {
+                match instructions.get($i + 1) {
+                    Some(Instruction::StoreVar(_)) => true,
+                    Some(Instruction::WriteBackVar(n)) => is_main || locales.contains(n),
+                    _ => false,
+                }
+            };
         }
         // Lo mismo para las llamadas que no devuelven valor.
         macro_rules! check_pending {
@@ -1164,7 +1191,16 @@ impl<M: Module> CodeGen<M> {
                         stack.push(builder.use_var(var));
                     }
                 }
-                Instruction::StoreVar(name) | Instruction::StoreConst(name) => {
+                Instruction::WriteBackVar(name) if !is_main && !locales.contains(name) => {
+                    // A global read from a function: nothing to store for a list
+                    // or instance; a dict is an error, as in the VM.
+                    let val = stack.pop().ok_or("WriteBackVar: pila vacía")?;
+                    let name_ptr = self.cstr_ptr(&mut builder, name);
+                    let call = builder.ins().call(write_back_global_ref, &[val, name_ptr]);
+                    let r = builder.inst_results(call)[0];
+                    check!(r);
+                }
+                Instruction::StoreVar(name) | Instruction::StoreConst(name) | Instruction::WriteBackVar(name) => {
                     let val = stack.pop().ok_or("StoreVar: pila vacía")?;
                     escape!(val);
                     if let Some(&var) = var_table.get(name) {
@@ -1472,6 +1508,30 @@ impl<M: Module> CodeGen<M> {
                     stack.push(r);
                     check!(r);
                 }
+                Instruction::WriteBackIndex => {
+                    let child = stack.pop().ok_or("WriteBackIndex: pila vacía")?;
+                    let idx = stack.pop().ok_or("WriteBackIndex: pila vacía")?;
+                    let parent = stack.pop().ok_or("WriteBackIndex: pila vacía")?;
+                    escape!(child);
+                    // Only a changed dict goes back: a list on the path (`m[i][j]`)
+                    // skips the call.
+                    let llama = builder.create_block();
+                    let fin = builder.create_block();
+                    builder.append_block_param(fin, types::I64);
+                    let es_dict = inline::is_dict(&mut builder, child);
+                    builder.ins().brif(es_dict, llama, &[], fin, &[parent]);
+                    builder.switch_to_block(llama);
+                    let in_place = builder.ins().iconst(types::I64, vuelve_a_local!(i) as i64);
+                    let call = builder.ins().call(write_back_index_ref, &[parent, idx, child, in_place]);
+                    let escrito = builder.inst_results(call)[0];
+                    builder.ins().jump(fin, &[escrito]);
+                    builder.switch_to_block(fin);
+                    let r = builder.block_params(fin)[0];
+                    // Only ever stored back into the slot it came from.
+                    fresh.insert(r);
+                    stack.push(r);
+                    check!(r);
+                }
 
                 //    OOP — JIT-5                                              
                 Instruction::DefineShape(_) => { /* no-op: shapes ya registradas en run_program */ }
@@ -1483,16 +1543,21 @@ impl<M: Module> CodeGen<M> {
                     stack.push(builder.inst_results(call)[0]);
                     check!(*stack.last().unwrap());
                 }
-                Instruction::SetAttr(attr) => {
+                Instruction::SetAttr(attr) | Instruction::WriteBackAttr(attr) => {
                     let val = stack.pop().ok_or("SetAttr: pila vacía (val)")?;
                     let obj = stack.pop().ok_or("SetAttr: pila vacía (obj)")?;
                     escape!(val);
                     let name_ptr = self.cstr_ptr(&mut builder, attr);
-                    // Leaves the object on the stack, like the VM: the codegen
-                    // follows with StoreVar (write-back) or Pop.
-                    let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
-                    let f = if de_vuelta { set_attr_var_ref } else { set_attr_ref };
-                    let call = builder.ins().call(f, &[obj, name_ptr, val]);
+                    let call = if matches!(instr, Instruction::WriteBackAttr(_)) {
+                        let in_place = builder.ins().iconst(types::I64, vuelve_a_local!(i) as i64);
+                        builder.ins().call(write_back_attr_ref, &[obj, name_ptr, val, in_place])
+                    } else {
+                        // Leaves the object on the stack, like the VM: the codegen
+                        // follows with StoreVar (write-back) or Pop.
+                        let de_vuelta = matches!(instructions.get(i + 1), Some(Instruction::StoreVar(_)));
+                        let f = if de_vuelta { set_attr_var_ref } else { set_attr_ref };
+                        builder.ins().call(f, &[obj, name_ptr, val])
+                    };
                     let r = builder.inst_results(call)[0];
                     fresh.insert(r);
                     stack.push(r);
@@ -1725,6 +1790,24 @@ mod inline {
         let t = b.ins().iconst(types::I64, VAL_TRUE);
         let f = b.ins().iconst(types::I64, VAL_FALSE);
         b.ins().select(c, t, f)
+    }
+
+    /// 1 if `v` points to a dict, else 0 (an immediate is never one).
+    pub fn is_dict(b: &mut FunctionBuilder, v: Value) -> Value {
+        let check = b.create_block();
+        let done = b.create_block();
+        b.append_block_param(done, types::I8);
+        let lo = b.ins().icmp_imm(IntCC::UnsignedGreaterThan, v, VAL_TRUE);
+        let hi = b.ins().icmp_imm(IntCC::UnsignedLessThan, v, DOUBLE_OFFSET);
+        let ptr = b.ins().band(lo, hi);
+        let no = no(b);
+        b.ins().brif(ptr, check, &[], done, &[no]);
+        b.switch_to_block(check);
+        let tag = b.ins().load(types::I8, MemFlags::trusted(), v, 0);
+        let dict = b.ins().icmp_imm(IntCC::Equal, tag, TAG_DICT as i64);
+        b.ins().jump(done, &[dict]);
+        b.switch_to_block(done);
+        b.block_params(done)[0]
     }
 
     /// Sets the shared byte of `v` if it points to a dict (see `SHARED_OFFSET`).

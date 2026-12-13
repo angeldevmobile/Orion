@@ -26,8 +26,12 @@ formato AAAA-MM-DD.
   copy of the inner dict and threw it away, with no error, in the interpreter,
   the JIT and `--build`. Each changed level now goes back into its parent, down
   to the variable; every index is still evaluated once, and a copy taken
-  before (`a = s["k"]`) keeps its value. Paths through lists only (`m[i][j]`)
-  already worked and run as fast as before. Through a module alias
+  before (`a = s["k"]`) keeps its value. A list or instance on the path is
+  changed in place and not written back, so paths through lists only
+  (`m[i][j]`) behave and run as before. Inside a function, a path from a
+  global list or instance works; from a global dict it is now an error
+  ("Cannot change the global dict 'g' inside a function"), where the write
+  used to vanish. Through a module alias
   (`m.datos["k"] = 5`) the write changes the alias's copy, as `m.x = 1`
   already did; the module's own functions keep seeing their value.
 

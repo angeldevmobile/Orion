@@ -152,6 +152,50 @@ show s
 "#, "key\n{k: {n: 8}}\nKey 'zz' not found\n{k: {n: 8}}\n");
 }
 
+#[test]
+fn a_list_on_the_path_is_not_written_back() {
+    // The value removes the list the path went through: the write lands in
+    // the removed list and `m` keeps what is left.
+    assert_output(r#"
+m = [[1], [2]]
+m[-1][0] = m.pop()[0] + 5
+show m
+"#, "[[1]]\n");
+}
+
+#[test]
+fn a_nested_write_into_a_global_from_a_function() {
+    // A list or instance read from a global changes in place; a dict would
+    // need storing back into the global, which is an error in both engines.
+    assert_output(r#"
+m = [[0]]
+fn put() {
+    m[0][0] = 1
+}
+put()
+show m
+shape B { d }
+b = B({"k": {"n": 0}})
+fn put_field() {
+    b.d["k"]["n"] = 2
+}
+put_field()
+show b.d
+g = {"a": {"n": 1}}
+fn change() {
+    g["a"]["n"] = 2
+}
+attempt { change() } handle e { show e }
+show g
+fn with_param(d) {
+    d["a"]["n"] = 3
+    return d
+}
+show with_param(g)
+show g
+"#, "[[1]]\n{k: {n: 2}}\nCannot change the global dict 'g' inside a function: pass it as an argument and return it\n{a: {n: 1}}\n{a: {n: 3}}\n{a: {n: 1}}\n");
+}
+
 //  Model-based fuzzing
 
 struct Rng(u64);

@@ -1263,13 +1263,15 @@ fn compile_assign_into(
     }
     for step in steps.iter().rev() {
         match step {
-            None => emit!(Instruction::SetIndex),
-            Some(attr) => emit!(Instruction::SetAttr(attr.to_string())),
+            None => emit!(Instruction::WriteBackIndex),
+            Some(attr) => emit!(Instruction::WriteBackAttr(attr.to_string())),
         }
     }
     // A variable gets the new value; `me` and other expressions are shared.
+    // A path writes back without a StoreVar, which would make the root local.
     match root {
-        Expr::Ident(name) if name != "me" => emit!(Instruction::StoreVar(name.clone())),
+        Expr::Ident(name) if name != "me" && steps.is_empty() => emit!(Instruction::StoreVar(name.clone())),
+        Expr::Ident(name) if name != "me" => emit!(Instruction::WriteBackVar(name.clone())),
         _ => emit!(Instruction::Pop),
     }
     Ok(())

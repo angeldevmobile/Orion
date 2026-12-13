@@ -122,4 +122,9 @@ pub enum Instruction {
     ToBool,              // pop x → push Bool(truthy(x))
     LoadDecimal([u8; 16]), // push decimal literal (`Decimal::serialize`)
     Dup2,                // [a, b] → [a, b, a, b]: container and key of a nested write
+    // Going back up a nested write: only a changed dict is stored into its
+    // parent; a list or instance was changed in place and is left alone.
+    WriteBackIndex,          // [parent, key, child] → parent
+    WriteBackAttr(String),   // [parent, child] → parent
+    WriteBackVar(String),    // pop root: stored if local; a dict in a global is an error
 }
