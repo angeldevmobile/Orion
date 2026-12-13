@@ -980,10 +980,6 @@ fn alloc_task(task: Arc<JitTask>) -> i64 {
 
 /// Invoca una función JIT con arity 0-8 de forma dinámica.
 unsafe fn call_fn_n(fn_ptr: i64, args: &[i64]) -> i64 {
-    super::heap::with_callback(|| call_fn_n_raw(fn_ptr, args))
-}
-
-unsafe fn call_fn_n_raw(fn_ptr: i64, args: &[i64]) -> i64 {
     let p = fn_ptr as usize;
     match args.len() {
         0 => std::mem::transmute::<usize, extern "C" fn() -> i64>(p)(),
@@ -1052,13 +1048,12 @@ fn lanzar(fn_name_ptr: i64, n_args: i64, suelta: bool) -> i64 {
 
     let task = Arc::new(JitTask { result: Mutex::new(None), done: Condvar::new() });
     let task_worker = Arc::clone(&task);
-    // Counted from here, before the worker sees `args`, until it is done.
-    let running = super::heap::TaskRunning::start();
+    // Roots until the body has run: no stack holds them before it starts.
+    let args = super::heap::Pinned::new(args);
 
     // Pool de hilos compartido (reutiliza workers) en vez de un hilo por spawn.
-    crate::task_pool::submit(move || {
-        let _running = running;
-        let result = unsafe { call_fn_n(fn_ptr, &args) };
+    crate::task_pool::submit(move || super::heap::run_task(|| {
+        let result = unsafe { call_fn_n(fn_ptr, &args.values) };
         task_worker.complete(if result == 0 {
             let e = unsafe { val_to_display(&decode_val(rt_take_error())) };
             if suelta {
@@ -1068,7 +1063,8 @@ fn lanzar(fn_name_ptr: i64, n_args: i64, suelta: bool) -> i64 {
         } else {
             Ok(result)
         });
-    });
+        drop(args);
+    }));
 
     alloc_task(task)
 }
@@ -1082,7 +1078,7 @@ pub extern "C" fn rt_await(task: i64) -> i64 {
         if v.tag == TAG_TASK {
             // Parking real vía Condvar: sin espera activa.
             let arc = &*(v.data_i as *const Arc<JitTask>);
-            arc.wait().unwrap_or_else(fallar)
+            super::heap::blocking(|| arc.wait()).unwrap_or_else(fallar)
         } else {
             task
         }

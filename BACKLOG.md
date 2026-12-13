@@ -18,9 +18,9 @@ pequeñas; después, estos, en este orden. Cada uno tiene su entrada abajo.
    Usar `--jit` por defecto tal cual no vale: los errores pierden la línea y
    la traza, y compilar todo el programa antes de ejecutarlo cuesta más que
    ejecutar un script corto.
-3. **Liberar strings y listas en el JIT** (fase 4 de "JIT: los objetos del
-   heap no se liberan"): conteo de referencias o un arena. Importa en
-   servidores y procesos de horas.
+3. ~~**Liberar strings y listas en el JIT**~~ (2026-12-12, PR #12): un
+   recolector mark-and-sweep sobre páginas propias; ver "JIT: los objetos
+   del heap no se liberan".
 
 ## Priorities: a serious web stack that scales
 
@@ -254,7 +254,15 @@ anterior en `orion-vm/target/base/`):
         fields count; failed reads are safepoints; finished tasks hand their
         pages to the main thread, and workers reuse released pages (3000
         awaited tasks: 2087 -> 28 MB, 9.6 -> 6.6 s).
-     5. Later: precise roots from Cranelift stack maps; generations.
+     5. ~~Collect while tasks run~~ (2026-12-12): a collection stops every
+        thread of compiled code at its next safepoint; a thread in `await`,
+        `task.sleep` or `timewarp.wait` counts as stopped. Each thread sweeps
+        its own pages when it resumes. Four tasks making 1.6M temporary
+        strings: 1144 -> 49 MB. Known: a task in a loop that allocates
+        nothing never reaches a safepoint, so collections are put off
+        (after 5 ms) until it allocates or ends; other waits (sockets,
+        channels, files) count as running the same way.
+     6. Later: precise roots from Cranelift stack maps; generations.
 
 Afecta a `jit/compiler.rs`, `jit/runtime.rs`, `jit/runtime_oop.rs`,
 `jit/bridge.rs` y al backend AOT (`--build`), que comparte el generador.

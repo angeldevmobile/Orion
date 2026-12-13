@@ -54,7 +54,7 @@ fn alloc_instance(inst: OrionInstance) -> i64 {
 
 /// Llama un act compilado (fn ptr) con 0-8 argumentos desde un slice.
 unsafe fn call_act_ptr(fn_ptr: i64, args: &[i64]) -> i64 {
-    // No `with_callback`: callers keep only stack values (`obj`, the new
+    // Callers keep only stack values (`obj`, the new
     // instance) after the call, and the stack is scanned.
     call_act_ptr_raw(fn_ptr, args)
 }

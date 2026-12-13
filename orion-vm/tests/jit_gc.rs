@@ -305,3 +305,86 @@ for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
     let collections = stderr.lines().filter(|l| l.starts_with("[gc]")).count();
     assert!(collections > 1000, "only {collections} collections in the executable");
 }
+
+#[test]
+fn gc_collects_while_tasks_run() {
+    // Tasks that allocate stop at safepoints, and a sleeping one or a main
+    // thread in `await` count as stopped: collections need not wait.
+    let src = r#"
+use task
+async fn guarda(n) {
+    xs = []
+    i = 0
+    while i < 600 {
+        xs.push({"n": n, "s": "valor " + str(n * 10000 + i)})
+        if i % 200 == 0 { task.sleep(1) }
+        i = i + 1
+    }
+    return xs
+}
+async fn duerme(ms) {
+    task.sleep(ms)
+    return "desperte " + str(ms)
+}
+ts = []
+k = 0
+while k < 3 {
+    ts.push(guarda(k))
+    k = k + 1
+}
+d = duerme(20)
+basura = 0
+i = 0
+while i < 2000 {
+    basura = basura + len("principal " + str(i))
+    i = i + 1
+}
+total = 0
+for t in ts {
+    xs = await t
+    for x in xs { total = total + len(x["s"]) + x["n"] }
+}
+show total
+show await d
+show basura
+"#;
+    assert_same_under_stress(src);
+    let path = write_temp(src);
+    let (_, err, ok) = run(
+        &["--jit", path.to_str().unwrap()],
+        &[("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")],
+    );
+    let _ = fs::remove_file(&path);
+    assert!(ok, "{err}");
+    let with_tasks = err.lines()
+        .filter(|l| l.starts_with("[gc]"))
+        .filter_map(|l| l.split(" threads").next()?.rsplit(' ').next()?.parse::<usize>().ok())
+        .filter(|&n| n >= 3)
+        .count();
+    assert!(with_tasks > 100, "only {with_tasks} collections while tasks ran");
+}
+
+#[test]
+fn gc_a_task_that_never_allocates_does_not_hang() {
+    // It never reaches a safepoint: collections are put off, not waited for.
+    assert_same_under_stress(r#"
+async fn gira(n) {
+    t = 0
+    i = 0
+    while i < n {
+        t = t + i % 7
+        i = i + 1
+    }
+    return t
+}
+g = gira(20000000)
+b = 0
+i = 0
+while i < 3000 {
+    b = b + len("principal " + str(i))
+    i = i + 1
+}
+show b
+show await g
+"#);
+}

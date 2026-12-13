@@ -31,7 +31,7 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
         // wait(duration) → pausa; acepta "1s", "500ms", "1000ns" o número en segundos
         "wait" | "sleep" => {
             let duration = if args.is_empty() { 1.0 } else { parse_duration(&args[0])? };
-            std::thread::sleep(std::time::Duration::from_secs_f64(duration));
+            crate::jit::heap::blocking(|| std::thread::sleep(std::time::Duration::from_secs_f64(duration)));
             Ok(EvalValue::Null)
         }
         // clock() → cronómetro (dict con start_ns); medir con elapsed(clock)

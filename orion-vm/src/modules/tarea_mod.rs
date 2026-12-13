@@ -14,7 +14,7 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
         // sleep(ms) → Null  — pausa la ejecución
         "sleep" | "dormir" => {
             let ms = to_i64(args.first().ok_or("tarea.dormir requires (ms)")?)? as u64;
-            std::thread::sleep(Duration::from_millis(ms));
+            crate::jit::heap::blocking(|| std::thread::sleep(Duration::from_millis(ms)));
             Ok(EvalValue::Null)
         }
         // now() → timestamp Unix en ms
