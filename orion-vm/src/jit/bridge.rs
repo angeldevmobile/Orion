@@ -161,7 +161,7 @@ pub fn value_to_orion(v: &Value) -> i64 {
         Value::Str(s) => alloc_val(TAG_STR, string_to_cptr(s.clone()), 0.0),
         Value::List(items) => {
             let elems: Vec<i64> = items.borrow().iter().map(value_to_orion).collect();
-            let raw = Box::into_raw(Box::new(elems)) as i64;
+            let raw = super::heap::box_list(elems);
             alloc_val(TAG_LIST, raw, 0.0)
         }
         Value::Dict(map) => {
@@ -219,7 +219,7 @@ pub fn eval_to_orion(e: EvalValue) -> i64 {
             // (~10x bigger) for the i64s, and JIT lists are never freed.
             let mut elems: Vec<i64> = Vec::with_capacity(items.len());
             for item in items { elems.push(eval_to_orion(item)); }
-            alloc_val(TAG_LIST, Box::into_raw(Box::new(elems)) as i64, 0.0)
+            alloc_val(TAG_LIST, super::heap::box_list(elems), 0.0)
         }
         EvalValue::Dict(map) => alloc_dict(map.into_iter().map(|(k, v)| (k, eval_to_orion(v))).collect()),
         _ => alloc_val(TAG_NULL, 0, 0.0),
@@ -332,11 +332,11 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
                 ("keys", 1) => {
                     let keys: Vec<i64> = map.keys()
                         .map(|k| alloc_val(TAG_STR, string_to_cptr(k.clone()), 0.0)).collect();
-                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(keys)) as i64, 0.0))
+                    Some(alloc_val(TAG_LIST, super::heap::box_list(keys), 0.0))
                 }
                 ("values", 1) => {
                     let vals: Vec<i64> = map.values().copied().collect();
-                    Some(alloc_val(TAG_LIST, Box::into_raw(Box::new(vals)) as i64, 0.0))
+                    Some(alloc_val(TAG_LIST, super::heap::box_list(vals), 0.0))
                 }
                 _ => None,
             }
@@ -345,11 +345,11 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
             let items = unsafe { &mut *(v.data_i as *mut Vec<i64>) };
             match (name, args.len()) {
                 ("len", 1) => Some(alloc_val(TAG_INT, items.len() as i64, 0.0)),
-                ("push" | "append", 2) => { items.push(args[1]); Some(primero) }
+                ("push" | "append", 2) => { super::heap::push_item(items, args[1]); Some(primero) }
                 // Como la VM: devuelve [elemento, lista].
                 ("pop", 1) => {
                     let item = items.pop().unwrap_or_else(null);
-                    let par = Box::into_raw(Box::new(vec![item, primero])) as i64;
+                    let par = super::heap::box_list(vec![item, primero]);
                     Some(alloc_val(TAG_LIST, par, 0.0))
                 }
                 ("first", 1) => Some(items.first().copied().unwrap_or_else(null)),
@@ -376,9 +376,24 @@ pub fn call_math(fname: &str, args: &[i64]) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_call_builtin(name_ptr: i64, argc: i64) -> i64 {
+    super::heap::poll();
     let name = unsafe { cstr_to_str(name_ptr) };
     let argc = argc as usize;
-    let arg_ptrs = super::runtime::drain_arg_buf(argc);
+    // Up to 8 arguments are copied to the stack: a Vec per call cost one
+    // malloc and free, more than `push` itself.
+    let mut small = [0i64; 8];
+    let big: Vec<i64>;
+    let arg_ptrs: &[i64] = if argc <= small.len() {
+        super::runtime::ARG_BUF.with(|b| {
+            let mut b = b.borrow_mut();
+            small[..argc].copy_from_slice(&b[..argc]);
+            b.drain(..argc);
+        });
+        &small[..argc]
+    } else {
+        big = super::runtime::drain_arg_buf(argc);
+        &big
+    };
     if name == "assert_eq" || name == "assert_ne" { return assert_jit(name, &arg_ptrs); }
     if let Some(r) = builtin_directo(name, &arg_ptrs) { return r; }
     let name = name.to_string();

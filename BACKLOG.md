@@ -170,6 +170,92 @@ anterior en `orion-vm/target/base/`):
 4. **Liberar objetos del heap** (strings, listas): conteo de referencias o un
    arena por llamada.
 
+   **Decided (2026-12-03): a mark-and-sweep collector for the JIT/AOT heap,
+   precise on the heap and conservative on the stack.** Refcounting would
+   touch most of `compiler.rs` and slow the loops; an arena per call frees
+   nothing in a script's top-level loop, the common case.
+   - Baseline (v0.1.12, `bench/jit/mem_*.orx`, 1M temporaries): the
+     interpreter stays at ~9 MB; the JIT grows to 103-242 MB (strings
+     241.6 MB, lists 103.1, dicts 202.8, instances 241.4).
+   - Objects and payloads are separate entries in the registry, each with its
+     own mark: list `push`/`reverse`/`sort` return a new `OrionVal` sharing
+     the same `Vec` (`runtime_oop.rs` `call_method_list`), and `rt_make_str`
+     points at literal bytes that are not on the heap. A payload is freed only
+     when no live object reaches it; anything unregistered is never freed.
+   - Roots: the native stack from the JIT/AOT entry to the current frame and
+     the callee-saved registers (scanned conservatively), the globals table
+     (`rt_store_global`), `ARG_BUF`, the pending error and values held by
+     the bridge. Collection pauses while task threads are alive.
+   - First prototype (commit 2a55fe8): a registry of every allocation plus
+     a per-collection address index. Memory fell to 21-26 MB, but the JIT was
+     15-77 % slower and P1/P5 used *more* memory: the side tables grow with
+     the live heap, and each dead object went back through `free()`.
+   - **Redesign (2026-12-12): Orion's own allocator** (`jit/heap.rs`).
+     64 KiB pages aligned to their size, each holding blocks of one kind
+     (`OrionVal`, list `Vec`, dict, instance, task, string bytes) and one
+     size; strings use 31 classes up to 4 KiB, longer ones get their own
+     block. Each thread bumps through its own pages, with no lock. A block's
+     page is its address with the low bits cleared, so the collector needs no
+     index; each page header has a mark bitmap.
+   - Safepoints: `heap::poll()` at the entry of the ~30 runtime functions
+     compiled code calls that may allocate (arithmetic slow paths,
+     `rt_make_str`, `rt_get_index`, `rt_call_builtin`...). Compiled code has
+     no check of its own: one on each loop back edge cost 4-10 % in tight
+     loops, because it changed the loop's register allocation. `poll()` must
+     not be called once a runtime function holds values in its own buffers.
+   - Steps, each measured against `target/base/orion.exe`:
+     1. ~~Allocator alone, no freeing~~ (2026-12-12). Same output on P1-P8
+        (both loads). JIT vs v0.1.12: `mem_*` 11-36 % faster and 7-25 %
+        less memory (strings 242 -> 182 MB); P1-P8 2-16 % faster and up to
+        13 % less memory; AOT P1-P8 the same; loops without allocation
+        unchanged (within noise).
+     2. ~~Mark~~ (2026-12-12): roots = the stack from `run_main` down plus
+        the spilled callee-saved registers (conservative) and
+        `runtime::for_each_root`; tracing by page kind. A word is a block if
+        its 64 KiB page is set in a page bitmap built per collection, it is
+        below the page's `top` and on a block start (index by a magic
+        multiply, no division); objects go through an 8-entry prefetch
+        queue. 12-17 ns per live block (from 25). Collects when the heap grew
+        by as much as was live (8 MB at least): P1-P8 do 2-4 collections,
+        0-7 % of their time; all still faster than v0.1.12 (noisy machine).
+        Same output on P1-P8, and under `ORION_GC_STRESS=1` (20,127
+        collections in P1 short). Marks are cleared after each collection
+        until the sweep uses them.
+     3. ~~Sweep~~ (2026-12-12): lazy, a page when its pool needs room. Dead
+        blocks are dropped (list/dict/instance buffers go back to the system)
+        and linked into a free list inside the page, no `free()`; a free block
+        starts with a `FREE` word, so tracing skips it and no block is dropped
+        twice. Pages with no live block serve any pool; dead large strings
+        are freed at once. JIT vs v0.1.12: `mem_*` 104-242 MB -> 20-30 MB
+        (the interpreter: 10 MB) and still faster; P6 88 -> 40 MB; P1-P8 the
+        same or faster except within noise. Same output on P1-P8 (both
+        loads) and, under `ORION_GC_STRESS=1`, on the 64 `.orx` of tests,
+        demo and bench/jit (differences only from randomness, clocks,
+        network, AI answers, and `lista` with 1M items timing out).
+        Empty pages go back to the system (2026-12-12): at each collection,
+        the pages empty for a whole cycle past a 16-page reserve are
+        decommitted (`VirtualFree` on Windows, chunks from `VirtualAlloc`;
+        `madvise(MADV_DONTNEED)` elsewhere, chunks still from the Rust
+        allocator so LeakSanitizer sees the buffers inside). `Chunk.released`
+        keeps the collector off them; a page is recommitted when reused. A
+        program that keeps 23 MB live and then only makes temporaries gave
+        334 pages (21 MB) back. Peak memory is unchanged by this; long-running
+        processes (servers) are what gain.
+     4. ~~CI~~ (2026-12-12): CI runs on develop and runs `tests/jit_gc.rs`
+        (ASan does not: JIT code is not instrumented). Review fixes: a large string between chunks was freed while
+        live; container buffers count toward collection; the page bitmap
+        falls back to a chunk search past 512 KiB; leftover unswept pages
+        are swept at each collection; tasks block collection only while
+        running (and publish their pages' `top` when done); acts no longer
+        block it. `tests/jit_gc.rs` runs each case in the interpreter, the
+        JIT and the JIT under `ORION_GC_STRESS=1`, and one `--build`
+        executable under stress. Second review: a blocked collection keeps
+        its request; dict keys and growth by `push`, `d[k] = v` and new
+        fields count; failed reads are safepoints; finished tasks hand their
+        pages to the main thread, and workers reuse released pages (3000
+        awaited tasks: 2087 -> 28 MB, 9.6 -> 6.6 s).
+     5. Later: precise roots from Cranelift stack maps; generations.
+
 Afecta a `jit/compiler.rs`, `jit/runtime.rs`, `jit/runtime_oop.rs`,
 `jit/bridge.rs` y al backend AOT (`--build`), que comparte el generador.
 

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, develop]
   pull_request:
-    branches: [master, main]
+    branches: [master, main, develop]
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,6 +48,11 @@ jobs:
 
       - name: cargo test (differential VM-JIT)
         run: cargo test --test differential
+
+      # Collector of the JIT/AOT heap under ORION_GC_STRESS: interpreter,
+      # JIT and a native executable must give the same output.
+      - name: cargo test (recolector del JIT y del AOT)
+        run: cargo test --test jit_gc
 
       - name: cargo test (typechecker)
         run: cargo test --test typecheck

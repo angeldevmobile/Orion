@@ -419,7 +419,7 @@ impl CodeGen<JITModule> {
         let code_ptr = self.module.get_finalized_function(main_id);
         unsafe {
             let f: extern "C" fn() = std::mem::transmute(code_ptr);
-            f();
+            super::heap::run_main(f);
         }
         Ok(true)
     }

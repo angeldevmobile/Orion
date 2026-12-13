@@ -1,0 +1,13 @@
+-- Temporary instances created inside a function called in a loop.
+shape Punto { x: int, y: int }
+fn suma(i) {
+    p = Punto(i, i + 1)
+    return p.x + p.y
+}
+total = 0
+i = 0
+while i < 1000000 {
+    total = total + suma(i)
+    i = i + 1
+}
+show total

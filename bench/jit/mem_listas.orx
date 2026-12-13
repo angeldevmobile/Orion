@@ -1,0 +1,9 @@
+-- A small temporary list per pass, kept only by the loop variable.
+total = 0
+i = 0
+while i < 1000000 {
+    xs = [i, i + 1, i + 2]
+    total = total + xs[1]
+    i = i + 1
+}
+show total
