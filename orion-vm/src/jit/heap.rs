@@ -3,10 +3,14 @@
 //! bump with no lock. The collector marks what the program still reaches
 //! (precise on the heap, conservative on the stack); each page is swept when
 //! its pool needs room, its dead blocks going to a free list in the page.
+//! A collection stops every thread running compiled code at a safepoint (or
+//! while it waits), so tasks never hold collection back for long.
 
 use std::cell::{Cell, UnsafeCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::runtime::{OrionVal, JitDict, JitTask, TAG_STR, TAG_LIST, TAG_DICT, TAG_TASK};
 use super::runtime_oop::{OrionInstance, TAG_INSTANCE};
@@ -107,11 +111,10 @@ struct Local {
     chunk: usize,
     /// Bytes of pages and large blocks taken since the last collection.
     since_gc: usize,
-    /// Live bytes found by the last collection: the next one waits for as
-    /// many new bytes, so the work per byte allocated stays constant.
-    threshold: usize,
-    /// Chunks of this thread: only it sweeps their pages.
-    own_chunks: Vec<usize>,
+    /// Pages this thread allocates in: only it sweeps them.
+    my_pages: Vec<usize>,
+    /// Collections whose marks this thread's pools follow (`EPOCH`).
+    epoch: usize,
     /// Pages per pool marked by the last collection and not swept yet.
     unswept: [Vec<usize>; POOLS],
     /// Pages swept while looking for an empty one: (page, free list, free blocks).
@@ -123,14 +126,11 @@ struct Local {
 thread_local! {
     static LOCAL: UnsafeCell<Local> = const { UnsafeCell::new(Local {
         pools: [NO_RANGE; POOLS], next_page: 0, chunk_end: 0, chunk: 0,
-        since_gc: 0, threshold: 0, own_chunks: Vec::new(),
+        since_gc: 0, my_pages: Vec::new(), epoch: 0,
         unswept: [const { Vec::new() }; POOLS], ready: [const { Vec::new() }; POOLS], empty: Vec::new(),
     }) };
-    /// Highest stack address of the running program; 0 = not inside one.
-    static STACK_BASE: Cell<usize> = const { Cell::new(0) };
-    /// Runtime code calling compiled code back (e.g. `map`): it may hold new
-    /// values in its own buffers, out of the collector's sight.
-    static CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// This thread as a collector sees it; null while it runs no compiled code.
+    static ME: Cell<*const Mutator> = const { Cell::new(std::ptr::null()) };
 }
 
 /// A chunk of pages; `used` is the end of the pages handed out, past which
@@ -154,67 +154,164 @@ static RELEASED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Set by an allocation past the threshold; the next safepoint collects.
 static GC_FLAG: AtomicBool = AtomicBool::new(false);
-/// Tasks running on other threads. While any runs nothing is collected: it
-/// may hold the main thread's objects where the collector cannot see them.
-static RUNNING_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-/// What finished tasks leave behind: chunks for the main thread to sweep,
-/// unused pages of retired workers, and bytes they allocated.
-static ORPHANS: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
-static ORPHAN_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Live bytes found by the last collection, for the tasks' threshold.
-static LAST_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// A thread running compiled code (the main program or a task). While stopped
+/// its stack from `low` to `base` and its runtime roots are published here.
+struct Mutator {
+    running: AtomicBool,
+    base: usize,
+    low: AtomicUsize,
+    roots: Mutex<Vec<usize>>,
+}
 
-/// Counts a task as running until dropped, even if the task panics.
-pub(crate) struct TaskRunning(());
+static MUTATORS: Mutex<Vec<Arc<Mutator>>> = Mutex::new(Vec::new());
+/// Set while a collection stops the threads; they wait on `RESUME`.
+static STOP: AtomicBool = AtomicBool::new(false);
+static RESUME: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Collections done: a thread that sees a new one rebuilds its pools.
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
+/// How long a collection waits for the threads to stop before it gives up
+/// (one in a loop that allocates nothing) and tries again later.
+const STOP_WAIT: Duration = Duration::from_millis(5);
 
-impl TaskRunning {
-    pub(crate) fn start() -> Self {
-        RUNNING_TASKS.fetch_add(1, Ordering::SeqCst);
-        TaskRunning(())
+/// Values runtime code keeps where no stack scan sees them: a task's
+/// arguments until its body has run.
+static PINNED: Mutex<Option<HashMap<usize, Vec<i64>>>> = Mutex::new(None);
+static PIN_ID: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct Pinned { id: usize, pub(crate) values: Vec<i64> }
+
+impl Pinned {
+    pub(crate) fn new(values: Vec<i64>) -> Self {
+        let id = PIN_ID.fetch_add(1, Ordering::Relaxed);
+        PINNED.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, values.clone());
+        Pinned { id, values }
     }
 }
 
-impl Drop for TaskRunning {
+impl Drop for Pinned {
     fn drop(&mut self) {
-        // Runs on the task's thread: its pages pass to the main thread before
-        // the task stops counting. The worker keeps its chunk's unused pages.
-        LOCAL.with(|l| unsafe {
-            let l = &mut *l.get();
-            sync_tops();
-            l.pools = [NO_RANGE; POOLS];
-            let bytes = std::mem::take(&mut l.since_gc);
-            ORPHANS.lock().unwrap().0.append(&mut l.own_chunks);
-            let total = ORPHAN_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
-            if total >= LAST_LIVE.load(Ordering::Relaxed).max(MIN_THRESHOLD) {
-                GC_FLAG.store(true, Ordering::Relaxed);
-            }
+        if let Some(m) = PINNED.lock().unwrap().as_mut() { m.remove(&self.id); }
+    }
+}
+
+/// What finished tasks leave behind for the next collector: their pages,
+/// and which of them are empty.
+static ORPHANS: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+static ORPHAN_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Live bytes found by the last collection: the next one waits for as many
+/// new bytes, so the work per byte allocated stays constant.
+static LAST_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread registered as running compiled code until dropped, even if the
+/// code panics.
+struct Registered(Arc<Mutator>);
+
+impl Registered {
+    fn new(base: usize) -> Self {
+        let me = Arc::new(Mutator {
+            running: AtomicBool::new(false), base, low: AtomicUsize::new(base), roots: Mutex::new(Vec::new()),
         });
-        RUNNING_TASKS.fetch_sub(1, Ordering::SeqCst);
+        MUTATORS.lock().unwrap().push(me.clone());
+        ME.with(|m| m.set(&*me));
+        resume(&me);
+        Registered(me)
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        // Still running, so no collection is under way: the pages pass to
+        // the next collector, then the thread stops counting.
+        LOCAL.with(|l| unsafe { orphan(&mut *l.get()) });
+        MUTATORS.lock().unwrap().retain(|m| !Arc::ptr_eq(m, &self.0));
+        ME.with(|m| m.set(std::ptr::null()));
+    }
+}
+
+/// Hands this thread's pages to the next collector. The thread keeps its
+/// chunk's unused pages.
+unsafe fn orphan(l: &mut Local) {
+    sync_tops_of(l);
+    l.pools = [NO_RANGE; POOLS];
+    for q in 0..POOLS {
+        l.unswept[q].clear();
+        l.ready[q].clear();
+    }
+    let bytes = std::mem::take(&mut l.since_gc);
+    {
+        let mut o = ORPHANS.lock().unwrap();
+        o.0.append(&mut l.my_pages);
+        o.1.append(&mut l.empty);
+    }
+    let total = ORPHAN_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
+    if total >= LAST_LIVE.load(Ordering::Relaxed).max(MIN_THRESHOLD) {
+        GC_FLAG.store(true, Ordering::Relaxed);
     }
 }
 
 impl Drop for Local {
-    /// A retiring worker hands its chunk's unused pages to the main thread.
+    /// A retiring worker hands its chunk's unused pages over too.
     fn drop(&mut self) {
-        if self.next_page == self.chunk_end { return; }
-        let mut pages = Vec::new();
         while self.next_page < self.chunk_end {
-            pages.push(new_page(self));
+            let p = new_page(self);
+            self.empty.push(p);
         }
-        let mut o = ORPHANS.lock().unwrap();
-        o.0.append(&mut self.own_chunks);
-        o.1.append(&mut pages);
+        if !self.my_pages.is_empty() { unsafe { orphan(self) } }
     }
+}
+
+/// Back to running once no collection stops the threads; rebuilds the pools
+/// if one ran meanwhile.
+fn resume(me: &Mutator) {
+    loop {
+        me.running.store(true, Ordering::SeqCst);
+        if !STOP.load(Ordering::SeqCst) { break; }
+        me.running.store(false, Ordering::SeqCst);
+        let mut g = RESUME.0.lock().unwrap();
+        while STOP.load(Ordering::SeqCst) { g = RESUME.1.wait(g).unwrap(); }
+    }
+    LOCAL.with(|l| unsafe {
+        let l = &mut *l.get();
+        if l.epoch != EPOCH.load(Ordering::SeqCst) { rebuild(l) }
+    });
+}
+
+/// Makes this thread visible to a collector on another thread: its stack
+/// from `low` up, its own runtime roots and its pages' tops. Globals are
+/// shared and read when marking, never from a copy.
+fn publish(me: &Mutator, low: usize) {
+    sync_tops();
+    me.low.store(low, Ordering::Relaxed);
+    let mut r = me.roots.lock().unwrap();
+    r.clear();
+    super::runtime::for_each_thread_root(|v| r.push(v as usize));
+}
+
+/// Runs `f`, which waits (a task, a sleep) and touches no Orion value, with
+/// this thread counted as stopped: collections need not wait for it.
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    let me = ME.with(|m| m.get());
+    if me.is_null() { return f(); }
+    let me = unsafe { &*me };
+    let regs = std::hint::black_box(spill_registers());
+    publish(me, &regs as *const _ as usize);
+    me.running.store(false, Ordering::SeqCst);
+    let r = f();
+    resume(me);
+    std::hint::black_box(&regs);
+    r
 }
 
 /// The page each pool of this thread is filling ends at its bump pointer.
 fn sync_tops() {
-    LOCAL.with(|l| unsafe {
-        for p in (*l.get()).pools.iter().filter(|p| p.end != 0) {
-            (*page_of(p.end - 1)).top = p.bump;
-        }
-    });
+    LOCAL.with(|l| sync_tops_of(unsafe { &*l.get() }));
+}
+
+fn sync_tops_of(l: &Local) {
+    for p in l.pools.iter().filter(|p| p.end != 0) {
+        unsafe { (*page_of(p.end - 1)).top = p.bump };
+    }
 }
 
 /// Collect after this many new bytes at least; more if more is live.
@@ -318,6 +415,7 @@ fn refill(l: &mut Local, pool: usize, size: usize, kind: Kind) -> usize {
     } else if let Some(page) = RELEASED.lock().unwrap().pop() {
         os::reuse(page);
         set_released(page, false);
+        l.my_pages.push(page);
         page
     } else {
         new_page(l)
@@ -357,7 +455,6 @@ fn new_page(l: &mut Local) -> usize {
         let mut chunks = CHUNKS.lock().unwrap();
         l.chunk = chunks.len();
         chunks.push(Chunk { start, used: start, released: 0 });
-        l.own_chunks.push(start);
         l.next_page = start;
         l.chunk_end = start + bytes;
     }
@@ -370,6 +467,7 @@ fn new_page(l: &mut Local) -> usize {
         end: page + HEADER, top: page + HEADER, marks: [0; MARK_WORDS],
     }) };
     CHUNKS.lock().unwrap()[l.chunk].used = l.next_page;
+    l.my_pages.push(page);
     page
 }
 
@@ -486,7 +584,7 @@ unsafe fn drop_block(kind: Kind, a: usize) {
 #[inline]
 fn grew(l: &mut Local, bytes: usize) {
     l.since_gc += bytes;
-    if l.since_gc >= l.threshold.max(MIN_THRESHOLD) || config().stress {
+    if l.since_gc >= LAST_LIVE.load(Ordering::Relaxed).max(MIN_THRESHOLD) || config().stress {
         GC_FLAG.store(true, Ordering::Relaxed);
     }
 }
@@ -590,9 +688,8 @@ pub(crate) fn alloc_str(s: &[u8]) -> i64 {
 pub(crate) fn run_main(f: extern "C" fn()) {
     let marker = 0usize;
     let base = std::hint::black_box(&marker) as *const usize as usize;
-    STACK_BASE.with(|b| b.set(base + std::mem::size_of::<usize>()));
+    let _me = Registered::new(base + std::mem::size_of::<usize>());
     f();
-    STACK_BASE.with(|b| b.set(0));
 }
 
 /// AOT executables enter here: `main` passes the program's main.
@@ -602,14 +699,12 @@ pub extern "C" fn rt_run_main(f: i64) {
     run_main(f);
 }
 
-/// Wraps runtime code that calls compiled code back while it holds values
-/// only in its own buffers (e.g. results collected so far): no collection
-/// until it returns. Not needed when it only keeps values on the stack.
-pub(crate) fn with_callback<R>(f: impl FnOnce() -> R) -> R {
-    CALLBACK_DEPTH.with(|d| d.set(d.get() + 1));
-    let r = f();
-    CALLBACK_DEPTH.with(|d| d.set(d.get() - 1));
-    r
+/// Runs a task's body on a worker thread as a thread of compiled code.
+pub(crate) fn run_task(f: impl FnOnce()) {
+    let marker = 0usize;
+    let base = std::hint::black_box(&marker) as *const usize as usize;
+    let _me = Registered::new(base + std::mem::size_of::<usize>());
+    f();
 }
 
 /// Safepoint: called first thing by every runtime function that compiled
@@ -628,19 +723,50 @@ fn collect_at_safepoint() {
         GC_FLAG.store(false, Ordering::Relaxed);
         return;
     }
-    // Blocked for now: the request stays for a later safepoint.
-    let base = STACK_BASE.with(|b| b.get());
-    if base == 0 || CALLBACK_DEPTH.with(|d| d.get()) > 0 || RUNNING_TASKS.load(Ordering::SeqCst) > 0 {
+    let me = ME.with(|m| m.get());
+    if me.is_null() { return; }
+    let me = unsafe { &*me };
+    // Callee-saved registers may hold values of the frames above: spill them
+    // here, inside the published range.
+    let regs = std::hint::black_box(spill_registers());
+    publish(me, &regs as *const _ as usize);
+    if STOP.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        // Another thread collects: wait for it here.
+        me.running.store(false, Ordering::SeqCst);
+        resume(me);
+        std::hint::black_box(&regs);
         return;
     }
-    // Under stress the flag stays set: every safepoint collects.
-    if !config().stress { GC_FLAG.store(false, Ordering::Relaxed); }
-    // Callee-saved registers may hold values of the frames above: spill them
-    // here, inside the scanned range.
-    let regs = std::hint::black_box(spill_registers());
-    let low = &regs as *const _ as usize;
-    unsafe { collect(low, base) };
+    if others_stopped(me) {
+        // Under stress the flag stays set: every safepoint collects.
+        if !config().stress { GC_FLAG.store(false, Ordering::Relaxed); }
+        unsafe { collect() };
+    } else {
+        // A thread runs without a safepoint (a loop that allocates nothing,
+        // a long builtin): try again after as many new bytes.
+        GC_FLAG.store(false, Ordering::Relaxed);
+        LOCAL.with(|l| unsafe { (*l.get()).since_gc = 0 });
+        if config().trace { eprintln!("[gc-wait] put off: a thread did not reach a safepoint"); }
+    }
+    {
+        let _g = RESUME.0.lock().unwrap();
+        STOP.store(false, Ordering::SeqCst);
+        RESUME.1.notify_all();
+    }
     std::hint::black_box(&regs);
+}
+
+/// Waits until every other thread of compiled code is stopped; false if
+/// one still runs after `STOP_WAIT`.
+fn others_stopped(me: &Mutator) -> bool {
+    let t0 = Instant::now();
+    loop {
+        let all = MUTATORS.lock().unwrap().iter()
+            .all(|m| std::ptr::eq(&**m, me) || !m.running.load(Ordering::SeqCst));
+        if all { return true; }
+        if t0.elapsed() > STOP_WAIT { return false; }
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -808,20 +934,18 @@ fn prefetch(p: usize) {
     let _ = p;
 }
 
-/// Marks from the roots: the stack between `stack_low` and `stack_high`
-/// (conservatively) and what the runtime keeps aside. Then frees dead large
-/// blocks and leaves every page of this thread to be swept by its pool.
-unsafe fn collect(stack_low: usize, stack_high: usize) {
-    let t0 = std::time::Instant::now();
-    sync_tops();
-    // Finished tasks' chunks become this thread's, before `CHUNKS` is read:
+/// Runs with every other thread of compiled code stopped. Marks from the
+/// roots: each thread's stack (conservatively) and runtime roots, and the
+/// current globals and pinned values. Then frees dead large blocks; each thread sweeps its
+/// own pages after it resumes.
+unsafe fn collect() {
+    let t0 = Instant::now();
+    // Finished tasks' pages become this thread's, before `CHUNKS` is read:
     // a page handed over is always below its chunk's `used`.
     LOCAL.with(|l| {
         let l = &mut *l.get();
         let mut o = ORPHANS.lock().unwrap();
-        for c in o.0.drain(..) {
-            if !l.own_chunks.contains(&c) { l.own_chunks.push(c) }
-        }
+        l.my_pages.append(&mut o.0);
         l.empty.append(&mut o.1);
         ORPHAN_BYTES.store(0, Ordering::SeqCst);
     });
@@ -832,23 +956,12 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     // A bitmap over the chunks' span, up to 512 KiB (32 GiB of addresses).
     let words = (pages_hi - pages_lo) / PAGE_SIZE / 64 + 1;
     let mut page_map = if words <= 1 << 16 { vec![0u64; words] } else { Vec::new() };
-    // Pages the last collection marked and no pool swept since: sweep them
-    // now, or a pool no longer used would keep its dead objects forever.
-    LOCAL.with(|l| {
-        let l = &mut *l.get();
-        for q in 0..POOLS {
-            while let Some(page) = l.unswept[q].pop() {
-                match sweep(page) {
-                    Some((free, n)) => l.ready[q].push((page, free, n)),
-                    None => l.empty.push(page),
-                }
-            }
-        }
-    });
+    let mut pages = 0;
     for c in &chunks {
         for p in (c.start..c.used).step_by(PAGE_SIZE) {
             if c.released & (1 << ((p - c.start) / PAGE_SIZE)) != 0 { continue; }
             (*(p as *mut Page)).marks = [0; MARK_WORDS];
+            pages += 1;
             if !page_map.is_empty() {
                 let i = (p - pages_lo) / PAGE_SIZE;
                 page_map[i / 64] |= 1 << (i % 64);
@@ -864,12 +977,19 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
         work: Vec::new(), live_blocks: 0, live_bytes: 0,
     };
 
-    let mut addr = (stack_low + 7) & !7;
-    while addr + 8 <= stack_high {
-        m.mark(std::ptr::read_volatile(addr as *const usize));
-        addr += 8;
+    let threads: Vec<Arc<Mutator>> = MUTATORS.lock().unwrap().clone();
+    for t in &threads {
+        let mut addr = (t.low.load(Ordering::Relaxed) + 7) & !7;
+        while addr + 8 <= t.base {
+            m.mark(std::ptr::read_volatile(addr as *const usize));
+            addr += 8;
+        }
+        for &v in t.roots.lock().unwrap().iter() { m.mark(v) }
     }
-    super::runtime::for_each_root(|v| m.mark(v as usize));
+    for vs in PINNED.lock().unwrap().iter().flat_map(|p| p.values()) {
+        for &v in vs { m.mark(v as usize) }
+    }
+    super::runtime::for_each_global(|v| m.mark(v as usize));
     m.trace();
 
     // Large blocks: freed at once.
@@ -884,39 +1004,55 @@ unsafe fn collect(stack_low: usize, stack_high: usize) {
     }
     LARGE.lock().unwrap().append(&mut kept);
 
-    let (pages, released) = LOCAL.with(|l| {
-        let l = &mut *l.get();
-        l.pools = [NO_RANGE; POOLS];
-        for q in 0..POOLS {
-            l.unswept[q].clear();
-            l.ready[q].clear();
-        }
-        let mut pages = 0;
-        for c in chunks.iter().filter(|c| l.own_chunks.contains(&c.start)) {
-            for p in (c.start..c.used).step_by(PAGE_SIZE) {
-                if c.released & (1 << ((p - c.start) / PAGE_SIZE)) != 0 { continue; }
-                let pool = (*(p as *const Page)).pool;
-                if pool != NO_POOL { l.unswept[pool as usize].push(p); }
-                pages += 1;
+    LAST_LIVE.store(m.live_bytes, Ordering::Relaxed);
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    LOCAL.with(|l| rebuild(&mut *l.get()));
+    if config().trace {
+        eprintln!("[gc] {} pages ({} released), {} threads, {} live blocks, {} KB live, {} large freed, {} us",
+            pages, RELEASED.lock().unwrap().len(), threads.len(), m.live_blocks, m.live_bytes / 1024,
+            freed_large, t0.elapsed().as_micros());
+    }
+}
+
+/// After a collection, on the thread that owns the pages: each one waits to
+/// be swept by its pool, and empty pages past a small reserve go back to
+/// the system.
+unsafe fn rebuild(l: &mut Local) {
+    l.epoch = EPOCH.load(Ordering::SeqCst);
+    l.since_gc = 0;
+    l.pools = [NO_RANGE; POOLS];
+    // Pages the last cycle left unswept are swept now, or a pool no longer
+    // used would keep their dead objects forever.
+    let mut left: Vec<usize> = Vec::new();
+    for q in 0..POOLS {
+        left.append(&mut l.unswept[q]);
+        l.ready[q].clear();
+    }
+    left.sort_unstable();
+    for &p in &l.my_pages {
+        let pool = (*(p as *const Page)).pool;
+        if pool == NO_POOL { continue; }
+        if left.binary_search(&p).is_ok() {
+            match sweep(p) {
+                Some((free, n)) => l.ready[pool as usize].push((p, free, n)),
+                None => l.empty.push(p),
             }
+        } else {
+            l.unswept[pool as usize].push(p);
         }
-        // Pages empty since before this collection: no use for them in a
-        // whole cycle. Past a small reserve, their memory goes back.
+    }
+    if l.empty.len() > KEEP_EMPTY {
+        let mut gone = Vec::with_capacity(l.empty.len() - KEEP_EMPTY);
         let mut released = RELEASED.lock().unwrap();
         while l.empty.len() > KEEP_EMPTY {
             let p = l.empty.pop().unwrap();
             os::release(p);
             set_released(p, true);
             released.push(p);
+            gone.push(p);
         }
-        l.since_gc = 0;
-        l.threshold = m.live_bytes;
-        LAST_LIVE.store(m.live_bytes, Ordering::Relaxed);
-        (pages, released.len())
-    });
-    if config().trace {
-        eprintln!("[gc] {} pages ({} released), {} live blocks, {} KB live, {} large freed, {} us",
-            pages, released, m.live_blocks, m.live_bytes / 1024, freed_large, t0.elapsed().as_micros());
+        gone.sort_unstable();
+        l.my_pages.retain(|p| gone.binary_search(p).is_err());
     }
 }
 
