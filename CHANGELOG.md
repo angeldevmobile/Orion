@@ -14,7 +14,8 @@ formato AAAA-MM-DD.
   than the system allocator. Temporary lists, dicts and instances: 104-242 MB
   -> 20-23 MB. A log-processing script (P6 of the thesis benchmarks): 87 ->
   56 MB. Loops that allocate nothing run as before. Pages left empty go back
-  to the operating system.
+  to the operating system. What `async` tasks allocate is freed too: 3000
+  awaited tasks went from 2087 to 28 MB.
 - **Builtin calls in the JIT copy their arguments to the stack** instead of a
   new `Vec` per call: 5M `push` calls went from 448 to 181 ms.
 

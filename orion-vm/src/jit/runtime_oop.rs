@@ -232,7 +232,7 @@ pub extern "C" fn rt_set_attr(obj: i64, name_ptr: i64, val: i64) -> i64 {
                 let inst = get_inst_mut(obj);
                 match inst.fields.iter_mut().find(|(k, _)| k == name) {
                     Some((_, v)) => *v = val,
-                    None => inst.fields.push((name.to_string(), val)),
+                    None => super::heap::push_field(&mut inst.fields, name.to_string(), val),
                 }
                 obj
             }
@@ -254,7 +254,7 @@ pub extern "C" fn rt_set_attr_var(obj: i64, name_ptr: i64, val: i64) -> i64 {
     unsafe {
         let oval = decode_val(obj);
         if oval.tag != TAG_DICT || is_shared(obj) { return rt_set_attr(obj, name_ptr, val); }
-        dict_mut(oval.data_i).insert(cstr_to_str(name_ptr).to_string(), val);
+        super::heap::dict_insert(dict_mut(oval.data_i), cstr_to_str(name_ptr).to_string(), val);
         obj
     }
 }
@@ -467,7 +467,7 @@ unsafe fn call_method_list(data_i: i64, name_ptr: i64, args: &[i64]) -> i64 {
         "last"     => items.last().copied().unwrap_or_else(|| alloc_val(TAG_NULL, 0, 0.0)),
         "push" | "append" => {
             let item = args.first().copied().unwrap_or_else(|| alloc_val(TAG_NULL, 0, 0.0));
-            items.push(item);
+            super::heap::push_item(items, item);
             alloc_val(TAG_LIST, data_i, 0.0)
         }
         "reverse" => {

@@ -191,3 +191,117 @@ show w.correr()
     let collections = err.lines().filter(|l| l.starts_with("[gc]")).count();
     assert!(collections > 1000, "only {collections} collections: the act blocks the collector");
 }
+
+/// Runs `src` in the JIT under stress with the trace on; (stdout, collections).
+fn collections_under_stress(src: &str) -> (String, usize) {
+    let path = write_temp(src);
+    let (out, err, ok) = run(
+        &["--jit", path.to_str().unwrap()],
+        &[("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")],
+    );
+    let _ = fs::remove_file(&path);
+    assert!(ok, "{err}");
+    (out, err.lines().filter(|l| l.starts_with("[gc]")).count())
+}
+
+#[test]
+fn gc_collects_while_reads_keep_failing() {
+    // A failed read allocates its error: it must be a safepoint too.
+    let src = r#"
+xs = [1, 2, 3]
+d = {"a": 1}
+n = 0
+i = 0
+while i < 2000 {
+    attempt { x = xs[10] } handle e { n = n + 1 }
+    attempt { y = d["b"] } handle e { n = n + 1 }
+    i = i + 1
+}
+show n
+"#;
+    assert_same_under_stress(src);
+    let (_, collections) = collections_under_stress(src);
+    assert!(collections > 1000, "only {collections} collections: failed reads skip the safepoint");
+}
+
+#[test]
+fn gc_takes_over_the_pages_of_finished_tasks() {
+    // Each task leaves its pages behind; the main thread adopts and sweeps
+    // them, keeping the results it still holds.
+    let src = r#"
+async fn hacer(n) {
+    xs = []
+    i = 0
+    while i < 40 {
+        xs.push("t" + str(n) + "-" + str(i))
+        i = i + 1
+    }
+    return xs
+}
+keep = []
+k = 0
+while k < 60 {
+    r = await hacer(k)
+    if k % 10 == 0 { keep.push(r) }
+    k = k + 1
+}
+total = 0
+for xs in keep {
+    for x in xs { total = total + len(x) }
+}
+show total
+show keep[5][39]
+"#;
+    assert_same_under_stress(src);
+    let (_, collections) = collections_under_stress(src);
+    assert!(collections > 100, "only {collections} collections: finished tasks block the collector");
+}
+
+#[test]
+fn gc_aot_executable_collects_and_keeps_live_values() {
+    // `--build` enters through `rt_run_main`: same collector, same results.
+    let src = r#"
+shape P { x: int, y: int }
+keep = []
+i = 0
+while i < 1500 {
+    s = "item " + str(i)
+    d = {"k": s, "n": i}
+    if i % 100 == 0 { keep.push([s, d, P(i, i + 1)]) }
+    i = i + 1
+}
+for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
+"#;
+    let dir = std::env::temp_dir().join("orion_gc_aot");
+    fs::create_dir_all(&dir).unwrap();
+    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let orx = dir.join(format!("gc_{}_{}.orx", std::process::id(), id));
+    let exe = orx.with_extension(if cfg!(windows) { "exe" } else { "bin" });
+    fs::write(&orx, src).unwrap();
+    let (vm, vm_err, vm_ok) = run(&[orx.to_str().unwrap()], &[]);
+    assert!(vm_ok, "{vm_err}");
+    let (b_out, b_err, b_ok) = run(&["--build", orx.to_str().unwrap(), "-o", exe.to_str().unwrap()], &[]);
+    let log = format!("{b_out}{b_err}");
+    if !b_ok || !exe.exists() {
+        let _ = fs::remove_file(&orx);
+        // No system linker: nothing to check.
+        if log.contains("Linker") || log.contains("linker") || log.contains("program not found") {
+            eprintln!("aot: no linker available, test skipped");
+            return;
+        }
+        panic!("orion --build failed:\n{log}");
+    }
+    assert!(!log.contains("Bytecode:"), "built as a bytecode bundle, not native:\n{log}");
+    let out = Command::new(&exe)
+        .envs([("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")])
+        .output()
+        .expect("run the executable");
+    let _ = fs::remove_file(&orx);
+    let _ = fs::remove_file(&exe);
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(vm.replace("\r\n", "\n"), stdout, "executable differs from the interpreter under GC stress");
+    let collections = stderr.lines().filter(|l| l.starts_with("[gc]")).count();
+    assert!(collections > 1000, "only {collections} collections in the executable");
+}

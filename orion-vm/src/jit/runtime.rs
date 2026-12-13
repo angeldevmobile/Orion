@@ -624,8 +624,8 @@ pub extern "C" fn rt_make_dict_n(n: i64) -> i64 {
 /// `obj[idx]` — soporta List[Int], Dict[Str], Str[Int].
 #[no_mangle]
 pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
-    // Reading a list or dict allocates nothing: only the string branch polls,
-    // which keeps the check out of `xs[i]` loops.
+    // A successful list or dict read allocates nothing: only the string
+    // branch and the errors poll, which keeps the check out of `xs[i]` loops.
     unsafe {
         let ov = decode_val(obj);
         let iv = decode_val(idx);
@@ -636,14 +636,14 @@ pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
                 let i_usize = if i < 0 { (items.len() as i64 + i) as usize } else { i as usize };
                 match items.get(i_usize) {
                     Some(&p) => p,
-                    None => fallar(format!("Index {} out of range", i)),
+                    None => { super::heap::poll(); fallar(format!("Index {} out of range", i)) }
                 }
             }
             TAG_DICT => {
                 let key = dict_key(&iv);
                 match dict_ref(ov.data_i).get(&key) {
                     Some(&p) => p,
-                    None => fallar(format!("Key '{}' not found", key)),
+                    None => { super::heap::poll(); fallar(format!("Key '{}' not found", key)) }
                 }
             }
             TAG_STR => {
@@ -656,7 +656,7 @@ pub extern "C" fn rt_get_index(obj: i64, idx: i64) -> i64 {
                     None => fallar(format!("Index {} out of range in string", i)),
                 }
             }
-            _ => fallar("GetIndex: unsupported type"),
+            _ => { super::heap::poll(); fallar("GetIndex: unsupported type") }
         }
     }
 }
@@ -698,7 +698,7 @@ pub extern "C" fn rt_set_index_var(obj: i64, idx: i64, val: i64) -> i64 {
     unsafe {
         let ov = decode_val(obj);
         if ov.tag != TAG_DICT || is_shared(obj) { return rt_set_index(obj, idx, val); }
-        dict_mut(ov.data_i).insert(dict_key(&decode_val(idx)), val);
+        super::heap::dict_insert(dict_mut(ov.data_i), dict_key(&decode_val(idx)), val);
         obj
     }
 }

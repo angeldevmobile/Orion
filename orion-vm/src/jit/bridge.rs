@@ -345,7 +345,7 @@ fn builtin_directo(name: &str, args: &[i64]) -> Option<i64> {
             let items = unsafe { &mut *(v.data_i as *mut Vec<i64>) };
             match (name, args.len()) {
                 ("len", 1) => Some(alloc_val(TAG_INT, items.len() as i64, 0.0)),
-                ("push" | "append", 2) => { items.push(args[1]); Some(primero) }
+                ("push" | "append", 2) => { super::heap::push_item(items, args[1]); Some(primero) }
                 // Como la VM: devuelve [elemento, lista].
                 ("pop", 1) => {
                     let item = items.pop().unwrap_or_else(null);
