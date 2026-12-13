@@ -19,15 +19,19 @@ fn write_temp(src: &str) -> std::path::PathBuf {
 
 /// Runs orion with `args` and extra environment; (stdout, stderr, ok).
 fn run(args: &[&str], env: &[(&str, &str)]) -> (String, String, bool) {
-    run_exe(std::path::Path::new(env!("CARGO_BIN_EXE_orion")), args, env)
+    run_exe(std::path::Path::new(env!("CARGO_BIN_EXE_orion")), args, env, RUN_LIMIT)
 }
 
-/// Runs `exe`, killed if it takes more than `LIMIT`: a collector waiting
-/// forever must fail the test, not hang it.
-fn run_exe(exe: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (String, String, bool) {
+/// A program is killed past this: a collector waiting forever must fail
+/// the test, not hang it.
+const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+/// `--build` compiles the runtime in release the first time (minutes in CI).
+const BUILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Runs `exe`, killed if it takes more than `limit`.
+fn run_exe(exe: &std::path::Path, args: &[&str], env: &[(&str, &str)], limit: std::time::Duration) -> (String, String, bool) {
     use std::io::Read;
     use std::process::Stdio;
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
     let mut child = Command::new(exe)
         .args(args)
         .envs(env.iter().copied())
@@ -45,9 +49,9 @@ fn run_exe(exe: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (Strin
     let t0 = std::time::Instant::now();
     let status = loop {
         if let Some(st) = child.try_wait().expect("wait for orion") { break st; }
-        if t0.elapsed() > LIMIT {
+        if t0.elapsed() > limit {
             let _ = child.kill();
-            panic!("{} {:?} took more than {:?}", exe.display(), args, LIMIT);
+            panic!("{} {:?} took more than {:?}", exe.display(), args, limit);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
@@ -303,7 +307,10 @@ for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
     fs::write(&orx, src).unwrap();
     let (vm, vm_err, vm_ok) = run(&[orx.to_str().unwrap()], &[]);
     assert!(vm_ok, "{vm_err}");
-    let (b_out, b_err, b_ok) = run(&["--build", orx.to_str().unwrap(), "-o", exe.to_str().unwrap()], &[]);
+    let (b_out, b_err, b_ok) = run_exe(
+        std::path::Path::new(env!("CARGO_BIN_EXE_orion")),
+        &["--build", orx.to_str().unwrap(), "-o", exe.to_str().unwrap()], &[], BUILD_LIMIT,
+    );
     let log = format!("{b_out}{b_err}");
     if !b_ok || !exe.exists() {
         let _ = fs::remove_file(&orx);
@@ -315,7 +322,7 @@ for e in keep { show e[0] + " " + str(e[1]["n"]) + " " + str(e[2].y) }
         panic!("orion --build failed:\n{log}");
     }
     assert!(!log.contains("Bytecode:"), "built as a bytecode bundle, not native:\n{log}");
-    let (stdout, stderr, ok) = run_exe(&exe, &[], &[("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")]);
+    let (stdout, stderr, ok) = run_exe(&exe, &[], &[("ORION_GC_STRESS", "1"), ("ORION_GC_TRACE", "1")], RUN_LIMIT);
     let _ = fs::remove_file(&orx);
     let _ = fs::remove_file(&exe);
     let stdout = stdout.replace("\r\n", "\n");
