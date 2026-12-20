@@ -1,6 +1,10 @@
 use crate::eval_value::EvalValue;
 use indexmap::IndexMap as HashMap;
-use std::process::Command;
+use std::collections::HashMap as StdHashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
@@ -109,8 +113,98 @@ pub fn call(function: &str, args: Vec<EvalValue>) -> Result<EvalValue, String> {
             Ok(EvalValue::Str(path.to_string_lossy().into_owned()))
         }
 
+        // open(program, args?) → id de un programa que queda abierto para send/receive. Sin shell:
+        // los argumentos llegan tal cual, sin interpretar comillas ni símbolos.
+        "open" => {
+            let program = match args.first() {
+                Some(EvalValue::Str(program)) => program.clone(),
+                _ => return Err("process.open requires (program, args?)".into()),
+            };
+            let rest: Vec<String> = match args.get(1) {
+                Some(EvalValue::List(list)) => list.iter().map(|v| match v {
+                    EvalValue::Str(s) => s.clone(),
+                    other => format!("{}", other),
+                }).collect(),
+                None | Some(EvalValue::Null) => vec![],
+                Some(other) => return Err(format!("process.open: args must be a list, got {}", other.type_name())),
+            };
+            open(&program, &rest)
+        }
+        // send(id, line) → escribe una línea en la entrada del programa
+        "send" => {
+            let (id, line) = match (args.first(), args.get(1)) {
+                (Some(id), Some(EvalValue::Str(line))) => (to_i64(id)?, line.clone()),
+                _ => return Err("process.send requires (id, line)".into()),
+            };
+            let child = abierto(id)?;
+            let mut child = child.lock().map_err(|_| "process.send: lock".to_string())?;
+            let stdin = child.stdin.as_mut().ok_or("process.send: the program was closed")?;
+            stdin.write_all(line.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("process.send: {}", e))?;
+            Ok(EvalValue::Null)
+        }
+        // receive(id) → la siguiente línea que escribió el programa, o null si terminó
+        "receive" => {
+            let id = to_i64(args.first().ok_or("process.receive requires (id)")?)?;
+            let child = abierto(id)?;
+            let mut child = child.lock().map_err(|_| "process.receive: lock".to_string())?;
+            let mut line = String::new();
+            let read = child.stdout.read_line(&mut line).map_err(|e| format!("process.receive: {}", e))?;
+            if read == 0 {
+                return Ok(EvalValue::Null);
+            }
+            Ok(EvalValue::Str(line.trim_end_matches(['\n', '\r']).to_string()))
+        }
+        // close(id) → cierra su entrada, espera a que termine y devuelve su código de salida
+        "close" => {
+            let id = to_i64(args.first().ok_or("process.close requires (id)")?)?;
+            let child = abiertos().lock().map_err(|_| "process.close: lock".to_string())?.remove(&id);
+            let Some(child) = child else { return Ok(EvalValue::Null) };
+            let mut child = child.lock().map_err(|_| "process.close: lock".to_string())?;
+            drop(child.stdin.take());
+            let status = child.child.wait().map_err(|e| format!("process.close: {}", e))?;
+            Ok(EvalValue::Int(status.code().unwrap_or(-1) as i64))
+        }
+
         f => Err(format!("process.{}() does not exist", f)),
     }
+}
+
+/// Un programa abierto con `open`: se le escribe por su entrada y se lee su salida, línea a línea.
+struct Abierto {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+static ABIERTOS: OnceLock<Mutex<StdHashMap<i64, Arc<Mutex<Abierto>>>>> = OnceLock::new();
+static SIGUIENTE: AtomicI64 = AtomicI64::new(1);
+
+fn abiertos() -> &'static Mutex<StdHashMap<i64, Arc<Mutex<Abierto>>>> {
+    ABIERTOS.get_or_init(|| Mutex::new(StdHashMap::new()))
+}
+
+fn abierto(id: i64) -> Result<Arc<Mutex<Abierto>>, String> {
+    abiertos().lock().map_err(|_| "process: lock".to_string())?
+        .get(&id).cloned()
+        .ok_or_else(|| format!("process: {} is not open", id))
+}
+
+fn open(program: &str, args: &[String]) -> Result<EvalValue, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("process.open: {}: {}", program, e))?;
+    let stdin = child.stdin.take();
+    let stdout = BufReader::new(child.stdout.take().ok_or("process.open: no output")?);
+    let id = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+    abiertos().lock().map_err(|_| "process.open: lock".to_string())?
+        .insert(id, Arc::new(Mutex::new(Abierto { child, stdin, stdout })));
+    Ok(EvalValue::Int(id))
 }
 
 static INICIO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

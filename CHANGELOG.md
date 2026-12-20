@@ -3,6 +3,15 @@
 Los cambios notables del lenguaje, la stdlib y las herramientas. Fechas en
 formato AAAA-MM-DD.
 
+## Unreleased
+
+### Added
+- **`process.open`, `process.send`, `process.receive` and `process.close`.**
+  Start a program without a shell and talk to it one line at a time, for
+  tools that answer requests on their input and output.
+- **`blk` package.** Blake's engine from Orion: open, clean, compare,
+  review, chart and save Excel and CSV files. Needs Blake (Pro or Business).
+
 ## v0.1.12 - 2026-12-02
 
 ### Performance

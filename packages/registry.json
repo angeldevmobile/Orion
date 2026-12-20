@@ -101,6 +101,21 @@
         "id",
         "unique"
       ]
+    },
+    "blk": {
+      "version": "0.1.0",
+      "description": "Blake's engine from Orion: open, clean, compare, review, chart and save Excel and CSV files. Needs Blake with a Pro or Business plan and an Orion version with process.open.",
+      "author": "Flux Tech",
+      "type": "community",
+      "file": "blk.orx",
+      "sha256": "122f08c7b541f4c1314579c76df22e0f8b793207660d2ad1f5819680a77be469",
+      "tags": [
+        "excel",
+        "csv",
+        "reconciliation",
+        "data cleaning",
+        "blake"
+      ]
     }
   }
 }

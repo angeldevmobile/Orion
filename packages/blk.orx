@@ -1,0 +1,393 @@
+-- blk.orx - Blake's engine from Orion: open, clean, compare, review, chart and save
+-- Excel and CSV files. The engine is Blake's `blk`, written in Rust; it needs Blake
+-- installed with a Pro or Business plan.
+--
+--   orion --add blk
+--   use "blk" as blk
+--
+-- A sheet is a dict ({"sheet", "name", "rows", "columns"}) that every function takes
+-- first. Filters, new columns, sorting and pivots are chained in the engine and run
+-- once, when a result is needed.
+
+use "json"
+use "state"
+use "process"
+use "fs"
+
+-- The engine, started on first use and kept open for the whole program.
+
+fn _find() {
+    custom = process.env_var("BLK_PATH")
+    if custom != null { return custom }
+    local = process.env_var("LOCALAPPDATA")
+    places = ["/Applications/Blake.app/Contents/MacOS/blk", "/usr/bin/blk"]
+    if local != null { places = ["${local}\\Blake\\blk.exe"] + places }
+    for place in places {
+        if fs.exists(place) { return place }
+    }
+    return "blk"
+}
+
+fn _engine() {
+    id = state.get("blk.engine", null)
+    if id != null { return id }
+    path = _find()
+    attempt {
+        id = process.open(path, ["serve"])
+    } handle err {
+        error "blk was not found: install Blake (https://blake.fluxtechsoft.com) or set BLK_PATH"
+    }
+    state.set("blk.engine", id)
+    return id
+}
+
+fn _call(op, fields) {
+    id = _engine()
+    n = state.get("blk.next", 0) + 1
+    state.set("blk.next", n)
+    request = {"id": n, "op": op}
+    for k in fields.keys() {
+        if fields[k] != null { request[k] = fields[k] }
+    }
+    process.send(id, json.forge(request))
+    line = process.receive(id)
+    if line == null {
+        code = process.close(id)
+        state.set("blk.engine", null)
+        if code == 2 { error "blk needs Blake with a Pro or Business plan: https://blake.fluxtechsoft.com/planes" }
+        error "blk stopped (exit code ${code})"
+    }
+    answer = json.parse(line)
+    if answer["ok"] != yes { error answer["error"] }
+    return answer["result"]
+}
+
+fn _cell(value) {
+    if value == null { return null }
+    if value == yes { return "true" }
+    if value == no { return "false" }
+    return "${value}"
+}
+
+fn _get(options, key) {
+    if options == null { return null }
+    return options.get(key)
+}
+
+fn _ids(sheets) {
+    ids = []
+    for s in sheets { ids.push(s["sheet"]) }
+    return ids
+}
+
+-- Reading and writing
+
+-- open(path) -> sheet, read with Blake's checks: mixed dates, amounts, titles, Excel sheets
+fn open(path) {
+    return _call("open", {"path": path})
+}
+
+-- read_csv(path, {sep, decimal, date_format, encoding, name}?) -> sheet, fast, for clean files
+fn read_csv(path, options = null) {
+    return _call("read_csv", {"path": path, "sep": _get(options, "sep"), "decimal": _get(options, "decimal"),
+        "date_format": _get(options, "date_format"), "encoding": _get(options, "encoding"), "name": _get(options, "name")})
+}
+
+-- new(columns, name?) -> an empty sheet to fill with add_rows
+fn new(columns, name = null) {
+    return _call("new", {"columns": columns, "name": name})
+}
+
+-- add_rows(sheet, rows) -> sheet, rows as lists in column order (`append` is an Orion keyword)
+fn add_rows(sheet, rows) {
+    chunk = []
+    for row in rows {
+        cells = []
+        for value in row { cells.push(_cell(value)) }
+        chunk.push(cells)
+        if len(chunk) == 5000 {
+            _call("append", {"sheet": sheet["sheet"], "rows": chunk})
+            chunk = []
+        }
+    }
+    if len(chunk) > 0 { _call("append", {"sheet": sheet["sheet"], "rows": chunk}) }
+    return sheet
+}
+
+-- rows(sheet, {offset, limit}?) -> list of dicts; numbers and amounts as numbers
+fn rows(sheet, options = null) {
+    page = _call("rows", {"sheet": sheet["sheet"], "offset": _get(options, "offset"), "limit": _get(options, "limit")})
+    kinds = {}
+    for c in page["columns"] { kinds[c["name"]] = c["kind"] }
+    out = []
+    for cells in page["rows"] {
+        row = {}
+        i = 0
+        for c in page["columns"] {
+            value = cells[i]
+            if value != null and (c["kind"] == "number" or c["kind"] == "money") { value = float(value) }
+            row[c["name"]] = value
+            i += 1
+        }
+        out.push(row)
+    }
+    return out
+}
+
+-- count(sheet) -> how many rows
+fn count(sheet) {
+    return _call("info", {"sheet": sheet["sheet"], "count": yes})["rows"]
+}
+
+-- columns(sheet) -> {name: kind}, kind is text, number, money or date
+fn columns(sheet) {
+    out = {}
+    for c in _call("info", {"sheet": sheet["sheet"], "count": no})["columns"] { out[c["name"]] = c["kind"] }
+    return out
+}
+
+-- save(path, sheet or [sheets], names?) -> path; .xlsx, .csv, .txt or .blk (opens in Blake)
+fn save(path, sheets, names = null) {
+    if type(sheets) == "list" {
+        return _call("save_many", {"sheets": _ids(sheets), "names": names, "path": path})["path"]
+    }
+    return _call("save", {"sheet": sheets["sheet"], "path": path})["path"]
+}
+
+-- close(sheet) -> frees the engine's memory for this sheet
+fn close(sheet) {
+    _call("close", {"sheet": sheet["sheet"]})
+}
+
+-- version() -> the engine's version
+fn version() {
+    return _call("version", {})["version"]
+}
+
+-- Preparing (Blake's cleaning steps, saved with the .blk)
+
+fn _clean(sheet, steps) {
+    return _call("clean", {"sheet": sheet["sheet"], "steps": steps})
+}
+
+-- clean(sheet, column, {trim, case, numbers, symbols, unify, dates, fill}) -> sheet
+-- case: "upper", "lower" or "title"; fill: a value, or "above" for the value above
+fn clean(sheet, column, options) {
+    steps = []
+    if _get(options, "trim") == yes { steps.push({"op": "trim", "column": column}) }
+    if _get(options, "case") != null { steps.push({"op": "case", "column": column, "style": options["case"]}) }
+    if _get(options, "numbers") == yes { steps.push({"op": "textToNumber", "column": column}) }
+    if _get(options, "symbols") == yes { steps.push({"op": "removeSymbols", "column": column}) }
+    if _get(options, "unify") == yes { steps.push({"op": "unifySpelling", "column": column}) }
+    if _get(options, "dates") == yes { steps.push({"op": "unifyDates", "column": column}) }
+    if _get(options, "fill") != null { steps = steps + [_fill_step(column, options["fill"])] }
+    if len(steps) == 0 { error "Say what to clean, for example {\"trim\": yes}" }
+    return _clean(sheet, steps)
+}
+
+fn _fill_step(column, value) {
+    how = {"from": "value", "value": _cell(value)}
+    if value == "above" { how = {"from": "above"} }
+    return {"op": "fillEmpty", "column": column, "fill": how}
+}
+
+-- fill(sheet, column, value) -> sheet, empty cells get `value`, or "above" for the value above
+fn fill(sheet, column, value) {
+    return _clean(sheet, [_fill_step(column, value)])
+}
+
+-- dedupe(sheet, columns?) -> sheet without repeated rows; keeps the first
+fn dedupe(sheet, columns = null) {
+    keys = columns
+    if keys == null { keys = [] }
+    return _clean(sheet, [{"op": "removeDuplicates", "columns": keys}])
+}
+
+-- set_type(sheet, column, kind) -> sheet; kind: text, number, money, date_dmy or date_mdy
+fn set_type(sheet, column, kind) {
+    kinds = {"text": "text", "number": "number", "money": "money", "date_dmy": "dateDmy", "date_mdy": "dateMdy"}
+    if kinds.get(kind) == null { error "kind must be text, number, money, date_dmy or date_mdy" }
+    return _clean(sheet, [{"op": "setKind", "column": column, "kind": kinds[kind]}])
+}
+
+-- drop_empty_rows(sheet) -> sheet
+fn drop_empty_rows(sheet) {
+    return _clean(sheet, [{"op": "removeEmptyRows"}])
+}
+
+-- drop_columns(sheet, columns) -> sheet
+fn drop_columns(sheet, columns) {
+    return _clean(sheet, [{"op": "removeColumns", "columns": columns}])
+}
+
+-- Calculating. Expressions are SQL; column names with spaces go in double quotes.
+
+-- where(sheet, expr) -> a new sheet with the rows that match
+fn where(sheet, expr) {
+    return _call("where", {"sheet": sheet["sheet"], "expr": expr})
+}
+
+-- add_column(sheet, name, expr) -> a new sheet with the column
+fn add_column(sheet, name, expr) {
+    return _call("add_column", {"sheet": sheet["sheet"], "name": name, "expr": expr})
+}
+
+-- sort(sheet, by, descending?) -> a new sheet; `by` is a column or a list
+fn sort(sheet, by, descending = no) {
+    return _call("sort", {"sheet": sheet["sheet"], "by": by, "descending": descending})
+}
+
+-- pivot(sheet, {rows, sum | avg | count | min | max: column}) -> a new sheet
+fn pivot(sheet, options) {
+    for measure in ["sum", "avg", "count", "min", "max"] {
+        if options.get(measure) != null {
+            return _call("pivot", {"sheet": sheet["sheet"], "rows": options["rows"], "values": options[measure], "measure": measure})
+        }
+    }
+    error "Say what to add up, for example {\"rows\": \"Seller\", \"sum\": \"Amount\"}"
+}
+
+-- running_total(sheet, column, {order_by, descending}?) -> sheet with the running total
+fn running_total(sheet, column, options = null) {
+    step = {"op": "runningTotal", "column": column}
+    if _get(options, "order_by") != null {
+        step["order"] = {"column": options["order_by"], "descending": _get(options, "descending") == yes}
+    }
+    return _clean(sheet, [step])
+}
+
+-- percent_of_total(sheet, column) -> sheet with each row's share of the total, 0 to 100
+fn percent_of_total(sheet, column) {
+    return _clean(sheet, [{"op": "percentOfTotal", "column": column}])
+}
+
+-- formula(sheet, name, formula) -> sheet with a Blake formula column, like Excel: "=Amount * 0.18"
+fn formula(sheet, name, text) {
+    return _clean(sheet, [{"op": "formula", "name": name, "formula": text}])
+}
+
+-- query(sql, {name: sheet}) -> a new sheet with the result of the SQL
+fn query(sql, tables) {
+    ids = {}
+    for name in tables.keys() { ids[name] = tables[name]["sheet"] }
+    return _call("sql", {"sql": sql, "tables": ids})
+}
+
+-- Reviewing, like Blake's Review menu. Amounts come back as numbers, dates as
+-- "YYYY-MM-DD", and each row's cells by column name.
+
+fn _review(op, sheet, fields) {
+    fields["sheet"] = sheet["sheet"]
+    fields["plain"] = yes
+    return _call(op, fields)["result"]
+}
+
+-- describe(sheet, column) -> {count, empty, sum, mean, min, max, distinct}
+fn describe(sheet, column) {
+    return _review("stats", sheet, {"column": column})
+}
+
+-- group(sheet, by, {value, period}?) -> count, total, mean, min, max and share per group
+fn group(sheet, by, options = null) {
+    return _review("group", sheet, {"by": by, "value": _get(options, "value"), "period": _get(options, "period")})
+}
+
+-- top(sheet, column, {n, lowest, by}?) -> the highest (or lowest) rows
+fn top(sheet, column, options = null) {
+    return _review("top", sheet, {"column": column, "n": _get(options, "n"), "lowest": _get(options, "lowest"), "by": _get(options, "by")})
+}
+
+-- variation(sheet, date, {value, period}?) -> total per day, week, month, quarter or year and its change
+fn variation(sheet, date, options = null) {
+    return _review("variation", sheet, {"date": date, "value": _get(options, "value"), "period": _get(options, "period")})
+}
+
+-- outliers(sheet, column, {by, factor}?) -> values `factor` times (3) what is typical for their group
+fn outliers(sheet, column, options = null) {
+    fields = {"column": column, "factor": _get(options, "factor")}
+    if _get(options, "by") != null { fields["by"] = options["by"] }
+    return _review("outliers", sheet, fields)
+}
+
+-- benford(sheet, column, test?) -> Benford's law; test: "first", "first_two" or "last_two"
+fn benford(sheet, column, test = "first") {
+    tests = {"first": "first", "first_two": "firstTwo", "last_two": "lastTwo"}
+    if tests.get(test) == null { error "test must be first, first_two or last_two" }
+    return _review("benford", sheet, {"column": column, "test": tests[test]})
+}
+
+-- repeated_amounts(sheet, column) -> the same exact amount many times
+fn repeated_amounts(sheet, column) {
+    return _review("repeated_amounts", sheet, {"column": column})
+}
+
+-- duplicates(sheet, keys?) -> repeated rows; each says whether dedupe keeps it
+fn duplicates(sheet, keys = null) {
+    return _review("duplicates", sheet, {"keys": keys})
+}
+
+-- find_sum(sheet, column, target, margin?) -> which rows add up to `target`
+fn find_sum(sheet, column, target, margin = 0) {
+    return _review("find_sum", sheet, {"column": column, "target": target, "margin": margin})
+}
+
+-- check_balance(sheet) -> rows whose balance isn't the previous one plus their amount
+fn check_balance(sheet) {
+    return _review("check_balance", sheet, {})
+}
+
+-- problems(sheet) -> cells that don't read as their column's type, with a safe fix
+fn problems(sheet) {
+    return _review("problems", sheet, {})
+}
+
+-- Crossing
+
+-- compare(a, b, {keys, amount, date, tolerance, days}?) -> a sheet with matches, diffs, only_a, only_b
+-- `b` is a sheet or a file path; left out, the columns are guessed as in Blake.
+fn compare(a, b, options = null) {
+    other = b
+    if type(b) == "dict" { other = b["sheet"] }
+    result = _call("compare", {"a": a["sheet"], "b": other, "keys": _get(options, "keys"), "amount": _get(options, "amount"),
+        "date": _get(options, "date"), "tolerance": _get(options, "tolerance"), "days": _get(options, "days"), "plain": yes})
+    summary = result["summary"]
+    for k in summary.keys() { result[k] = summary[k] }
+    return result
+}
+
+-- bring(sheet, source, columns, {on, key, exact}) -> how many rows found their value
+-- Brings `columns` from another sheet or file, finding `on` in the source's `key`.
+fn bring(sheet, source, columns, options) {
+    from = source
+    if type(source) == "dict" { from = source["sheet"] }
+    key = _get(options, "key")
+    if key == null { key = options["on"] }
+    result = _call("bring", {"sheet": sheet["sheet"], "source": from, "columns": columns, "column": options["on"], "key": key,
+        "exact": _get(options, "exact"), "plain": yes})
+    return result["summary"]
+}
+
+-- repeat(steps, a, b?) -> repeats the steps saved in a .blk with new files
+fn repeat(steps, a, b = null) {
+    return _call("repeat", {"steps": steps, "a": a, "b": b})
+}
+
+-- Charts
+
+-- chart(sheet, kind, {x, y, measure, title, limit, path}) -> path of an Excel file with an
+-- editable chart. kind: bar, column, line, area, donut or scatter. Left out, x is the first
+-- column and y the last one.
+fn chart(sheet, kind, options) {
+    kinds = {"bar": "bars", "bars": "bars", "column": "columns", "columns": "columns", "line": "line",
+        "area": "area", "donut": "donut", "scatter": "scatter"}
+    if kinds.get(kind) == null { error "kind must be bar, column, line, area, donut or scatter" }
+    names = columns(sheet).keys()
+    x = _get(options, "x")
+    if x == null { x = names[0] }
+    y = _get(options, "y")
+    if y == null and len(names) > 1 and _get(options, "x") == null { y = names[len(names) - 1] }
+    path = _get(options, "path")
+    if path == null { error "Say where to save the chart, for example {\"path\": \"chart.xlsx\"}" }
+    return _call("chart", {"sheet": sheet["sheet"], "path": path, "kind": kinds[kind], "x": x, "y": y,
+        "measure": _get(options, "measure"), "title": _get(options, "title"), "limit": _get(options, "limit")})["path"]
+}

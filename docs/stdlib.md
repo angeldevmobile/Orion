@@ -198,6 +198,12 @@ res = process.execute("git status")
 show res.out
 process.background("server.exe")
 exists = process.check_dependency("ffmpeg")
+
+-- Talk to a program line by line (no shell; arguments go as a list)
+id = process.open("blk", ["serve"])
+process.send(id, "{\"id\":1,\"op\":\"version\"}")
+line = process.receive(id)   -- one line, or null when the program closed its output
+code = process.close(id)     -- closes its input, waits, returns the exit code
 ```
 
 ### Security and cryptography

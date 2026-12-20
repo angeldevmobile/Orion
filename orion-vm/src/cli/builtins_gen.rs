@@ -146,6 +146,10 @@ pub fn generated_modules(v: &mut Vec<BuiltinDoc>) {
     v.push(f("process", "exit", "process.exit(code?)", "Termina el proceso"));
     v.push(f("process", "env_var", "process.env_var(key)", "Valor de variable de entorno"));
     v.push(f("process", "cwd", "process.cwd()", "Directorio actual"));
+    v.push(f("process", "open", "process.open(program, args?)", "Id de un programa que queda abierto para send/receive. Sin shell: los argumentos llegan tal cual, sin interpretar comillas ni símbolos."));
+    v.push(f("process", "send", "process.send(id, line)", "Escribe una línea en la entrada del programa"));
+    v.push(f("process", "receive", "process.receive(id)", "La siguiente línea que escribió el programa, o null si terminó"));
+    v.push(f("process", "close", "process.close(id)", "Cierra su entrada, espera a que termine y devuelve su código de salida"));
     // env (env_mod.rs)
     v.push(f("env", "pull", "env.pull(key, default?)", "Valor de la variable de entorno"));
     v.push(f("env", "get", "env.get(key, default?)", "Alias de env.pull."));
