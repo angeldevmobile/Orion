@@ -154,6 +154,11 @@ fn save(path, sheets, names = null) {
     return _call("save", {"sheet": sheets["sheet"], "path": path})["path"]
 }
 
+-- show(sheet, path?) -> path of the .blk; opens the sheet in Blake. Without path, in a new temporary folder
+fn show(sheet, path = null) {
+    return _call("show", {"sheet": sheet["sheet"], "path": path})["path"]
+}
+
 -- close(sheet) -> frees the engine's memory for this sheet
 fn close(sheet) {
     _call("close", {"sheet": sheet["sheet"]})
